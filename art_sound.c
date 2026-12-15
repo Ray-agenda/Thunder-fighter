@@ -1,0 +1,399 @@
+#include <stdio.h>
+#include <string.h>
+#include <SDL.h>
+#include <SDL_ttf.h>
+#include "game.h"
+#include "internal.h"
+
+/* =========================
+ * 美術與音效（feature/art-sound 分支）
+ * 負責：視窗/渲染、文字、圖形、音效/BGM
+ * 目前以幾何圖形 + 系統字型呈現，方便替換成sprite/資源
+ * ========================= */
+
+/* ---------- 影片/文字 ---------- */
+static SDL_Window   *g_window   = NULL;
+static SDL_Renderer *g_renderer = NULL;
+static TTF_Font     *g_font     = NULL;
+
+/* ---------- 音效 ---------- */
+#define AUDIO_RATE    22050
+#define AUDIO_SAMPLES 1024
+
+static int  g_audio_ready = 0;
+static float g_phase = 0.0f;
+
+/* 一次性音效狀態（射擊/爆炸） */
+static float  g_tone_freq = 0.0f;
+static float  g_tone_gain = 0.0f;
+static Uint32 g_tone_samples_left = 0;
+
+/* BGM 狀態 */
+static int     g_bgm_on = 0;
+static Uint32  g_bgm_sample_pos = 0;
+
+/* 簡易 BGM 音符循環（0 代表靜音） */
+static const float g_bgm_notes[] = {
+    262.0f, 294.0f, 330.0f, 349.0f,
+    392.0f, 349.0f, 330.0f, 294.0f
+};
+#define BGM_NOTE_COUNT ((int)(sizeof(g_bgm_notes) / sizeof(g_bgm_notes[0])))
+
+/* =========================
+ * 音效引擎
+ * ========================= */
+
+static void audio_callback(void *userdata, Uint8 *stream, int len)
+{
+    Sint16 *out = (Sint16 *)stream;
+    (void)userdata;
+    int samples = len / 2;
+    int i;
+
+    for (i = 0; i < samples; i++) {
+        float value = 0.0f;
+
+        if (g_tone_samples_left > 0 && g_tone_gain > 0.0f) {
+            /* 一次性音效優先 */
+            g_phase += g_tone_freq / (float)AUDIO_RATE;
+            if (g_phase >= 1.0f) {
+                g_phase -= 1.0f;
+            }
+            value = (g_phase < 0.5f) ? g_tone_gain : -g_tone_gain;
+            g_tone_samples_left--;
+        } else if (g_bgm_on) {
+            int note_idx = (int)((g_bgm_sample_pos / (AUDIO_RATE / 4)) % BGM_NOTE_COUNT);
+            float freq = g_bgm_notes[note_idx];
+            if (freq > 0.0f) {
+                g_phase += freq / (float)AUDIO_RATE;
+                if (g_phase >= 1.0f) {
+                    g_phase -= 1.0f;
+                }
+                value = (g_phase < 0.5f) ? 0.12f : -0.12f;
+            }
+            g_bgm_sample_pos++;
+        }
+
+        out[i] = (Sint16)(value * 32767.0f);
+    }
+}
+
+bool audio_init(void)
+{
+    SDL_AudioSpec want, have;
+
+    SDL_zero(want);
+    want.freq     = AUDIO_RATE;
+    want.format   = AUDIO_S16SYS;
+    want.channels = 1;
+    want.samples  = AUDIO_SAMPLES;
+    want.callback = audio_callback;
+
+    if (SDL_OpenAudio(&want, &have) < 0) {
+        /* 無音效裝置：遊戲仍可執行（無聲） */
+        g_audio_ready = 0;
+        return false;
+    }
+
+    g_audio_ready = 1;
+    SDL_PauseAudio(0);
+    return true;
+}
+
+void audio_cleanup(void)
+{
+    if (g_audio_ready) {
+        SDL_CloseAudio();
+        g_audio_ready = 0;
+    }
+}
+
+void audio_play_shoot(void)
+{
+    if (!g_audio_ready) return;
+    g_tone_freq = 880.0f;
+    g_tone_gain = 0.25f;
+    g_tone_samples_left = (Uint32)(AUDIO_RATE * 0.05); /* 50ms */
+}
+
+void audio_play_explosion(void)
+{
+    if (!g_audio_ready) return;
+    g_tone_freq = 120.0f;
+    g_tone_gain = 0.35f;
+    g_tone_samples_left = (Uint32)(AUDIO_RATE * 0.15); /* 150ms */
+}
+
+void audio_play_bgm(void)
+{
+    if (!g_audio_ready) return;
+    g_bgm_on = 1;
+    g_bgm_sample_pos = 0;
+}
+
+void audio_stop_bgm(void)
+{
+    g_bgm_on = 0;
+}
+
+/* =========================
+ * 影片/資源
+ * ========================= */
+
+bool assets_init(void)
+{
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) < 0) {
+        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return false;
+    }
+
+    g_window = SDL_CreateWindow(GAME_TITLE,
+                                SDL_WINDOWPOS_CENTERED,
+                                SDL_WINDOWPOS_CENTERED,
+                                SCREEN_WIDTH, SCREEN_HEIGHT,
+                                SDL_WINDOW_SHOWN);
+    if (!g_window) {
+        fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        return false;
+    }
+
+    g_renderer = SDL_CreateRenderer(g_window, -1,
+                                    SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!g_renderer) {
+        g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
+    }
+    if (!g_renderer) {
+        fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        return false;
+    }
+
+    if (TTF_Init() == 0) {
+        g_font = TTF_OpenFont("C:/Windows/Fonts/arial.ttf", 20);
+        if (!g_font) {
+            fprintf(stderr, "TTF_OpenFont failed: %s (text will use placeholder)\n",
+                    TTF_GetError());
+        }
+    } else {
+        fprintf(stderr, "TTF_Init failed: %s (text will use placeholder)\n",
+                TTF_GetError());
+    }
+
+    return true;
+}
+
+void assets_cleanup(void)
+{
+    if (g_font) {
+        TTF_CloseFont(g_font);
+        g_font = NULL;
+    }
+    TTF_Quit();
+
+    if (g_renderer) {
+        SDL_DestroyRenderer(g_renderer);
+        g_renderer = NULL;
+    }
+    if (g_window) {
+        SDL_DestroyWindow(g_window);
+        g_window = NULL;
+    }
+
+    SDL_Quit();
+}
+
+/* =========================
+ * 事件處理
+ * ========================= */
+
+bool art_events_pump(Game *game)
+{
+    SDL_Event event;
+
+    while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_QUIT) {
+            game->running = false;
+            return false;
+        }
+    }
+    return true;
+}
+
+/* =========================
+ * 渲染helper
+ * ========================= */
+
+static void draw_rect(float x, float y, float w, float h,
+                      Uint8 r, Uint8 g, Uint8 b)
+{
+    SDL_Rect rect;
+    rect.x = (int)x;
+    rect.y = (int)y;
+    rect.w = (int)w;
+    rect.h = (int)h;
+    SDL_SetRenderDrawColor(g_renderer, r, g, b, 255);
+    SDL_RenderFillRect(g_renderer, &rect);
+}
+
+static void draw_text(const char *text, int x, int y, int size,
+                      Uint8 r, Uint8 g, Uint8 b, bool center)
+{
+    SDL_Surface *surf;
+    SDL_Texture *tex;
+    SDL_Color color;
+    SDL_Rect dst;
+    int w, h;
+
+    if (!g_font) {
+        /* 字型 unavailable：以占位長條呈現 */
+        SDL_Rect bar;
+        bar.x = x;
+        bar.y = y;
+        bar.w = (int)SDL_strlen(text) * 8;
+        bar.h = size;
+        SDL_SetRenderDrawColor(g_renderer, 255, 255, 255, 255);
+        SDL_RenderFillRect(g_renderer, &bar);
+        return;
+    }
+
+    TTF_SetFontSize(g_font, size);
+    color.r = r;
+    color.g = g;
+    color.b = b;
+    color.a = 255;
+
+    surf = TTF_RenderUTF8_Blended(g_font, text, color);
+    if (!surf) {
+        return;
+    }
+
+    tex = SDL_CreateTextureFromSurface(g_renderer, surf);
+    w = surf->w;
+    h = surf->h;
+    SDL_FreeSurface(surf);
+
+    if (!tex) {
+        return;
+    }
+
+    if (center) {
+        x -= w / 2;
+    }
+
+    dst.x = x;
+    dst.y = y;
+    dst.w = w;
+    dst.h = h;
+    SDL_RenderCopy(g_renderer, tex, NULL, &dst);
+    SDL_DestroyTexture(tex);
+}
+
+/* =========================
+ * 渲染
+ * ========================= */
+
+void render_clear(void)
+{
+    SDL_SetRenderDrawColor(g_renderer, 10, 10, 30, 255); /* 深藍夜空 */
+    SDL_RenderClear(g_renderer);
+}
+
+void render_present(void)
+{
+    SDL_RenderPresent(g_renderer);
+}
+
+void render_player(const Player *player)
+{
+    if (!player->alive) {
+        return;
+    }
+    /* 機身 */
+    draw_rect(player->rect.x, player->rect.y,
+              player->rect.w, player->rect.h, 60, 160, 255);
+    /* 座艙 */
+    draw_rect(player->rect.x + player->rect.w / 2.0f - 4,
+              player->rect.y + 4, 8, 8, 200, 230, 255);
+}
+
+void render_bullets(const Bullet bullets[], int count)
+{
+    int i;
+    for (i = 0; i < count; i++) {
+        const Bullet *b = &bullets[i];
+        if (!b->active) {
+            continue;
+        }
+        if (b->owner == BULLET_OWNER_PLAYER) {
+            draw_rect(b->rect.x, b->rect.y, b->rect.w, b->rect.h, 255, 230, 80);
+        } else {
+            draw_rect(b->rect.x, b->rect.y, b->rect.w, b->rect.h, 255, 120, 80);
+        }
+    }
+}
+
+void render_enemies(const Enemy enemies[], int count)
+{
+    int i;
+    for (i = 0; i < count; i++) {
+        const Enemy *e = &enemies[i];
+        if (!e->active) {
+            continue;
+        }
+        if (e->type == ENEMY_TYPE_FAST) {
+            draw_rect(e->rect.x, e->rect.y, e->rect.w, e->rect.h, 255, 90, 90);
+        } else {
+            draw_rect(e->rect.x, e->rect.y, e->rect.w, e->rect.h, 200, 60, 60);
+        }
+    }
+}
+
+void render_explosions(const Explosion explosions[], int count)
+{
+    int i;
+    for (i = 0; i < count; i++) {
+        const Explosion *ex = &explosions[i];
+        int grow;
+        if (!ex->active) {
+            continue;
+        }
+        grow = ex->frame * 4;
+        draw_rect(ex->rect.x - grow, ex->rect.y - grow,
+                  ex->rect.w + grow * 2, ex->rect.h + grow * 2,
+                  255, 160, 40);
+    }
+}
+
+void render_hud(const Game *game)
+{
+    char buf[64];
+
+    SDL_snprintf(buf, sizeof(buf), "SCORE %d", game->player.score);
+    draw_text(buf, 10, 10, 20, 255, 255, 255, false);
+
+    SDL_snprintf(buf, sizeof(buf), "HP %d", game->player.hp);
+    draw_text(buf, SCREEN_WIDTH - 90, 10, 20, 120, 255, 120, false);
+
+    if (game->state == GAME_STATE_PAUSED) {
+        draw_text("PAUSED", SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2, 32,
+                  255, 255, 255, true);
+    }
+}
+
+void render_menu(const Game *game)
+{
+    (void)game;
+    draw_text("THUNDER FIGHTER", SCREEN_WIDTH / 2, 160, 36, 120, 200, 255, true);
+    draw_text("ARROWS / WASD  MOVE", SCREEN_WIDTH / 2, 300, 20, 200, 200, 200, true);
+    draw_text("SPACE  FIRE", SCREEN_WIDTH / 2, 330, 20, 200, 200, 200, true);
+    draw_text("P  PAUSE   ESC  QUIT", SCREEN_WIDTH / 2, 360, 20, 200, 200, 200, true);
+    draw_text("PRESS ENTER TO START", SCREEN_WIDTH / 2, 430, 24, 255, 230, 80, true);
+}
+
+void render_game_over(const Game *game)
+{
+    char buf[64];
+    draw_text("GAME OVER", SCREEN_WIDTH / 2, 220, 40, 255, 90, 90, true);
+    SDL_snprintf(buf, sizeof(buf), "FINAL SCORE %d", game->player.score);
+    draw_text(buf, SCREEN_WIDTH / 2, 300, 24, 255, 255, 255, true);
+    draw_text("PRESS ENTER TO RESTART", SCREEN_WIDTH / 2, 380, 22, 255, 230, 80, true);
+}
