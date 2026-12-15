@@ -2,19 +2,74 @@
 #include <string.h>
 #include <SDL.h>
 #include <SDL_ttf.h>
+#include <SDL_image.h>
 #include "game.h"
 #include "internal.h"
 
 /* =========================
  * 美術與音效（feature/art-sound 分支）
  * 負責：視窗/渲染、文字、圖形、音效/BGM
- * 目前以幾何圖形 + 系統字型呈現，方便替換成sprite/資源
+ * 以 sprite PNG（build\assets\sprites）+ 系統字型呈現，
+ * 貼圖載入失敗時退回幾何圖形
  * ========================= */
 
 /* ---------- 影片/文字 ---------- */
 static SDL_Window   *g_window   = NULL;
 static SDL_Renderer *g_renderer = NULL;
 static TTF_Font     *g_font     = NULL;
+
+/* ---------- Sprite 貼圖 ---------- */
+static SDL_Texture *tex_player        = NULL;
+static SDL_Texture *tex_enemy_basic   = NULL;
+static SDL_Texture *tex_enemy_fast    = NULL;
+static SDL_Texture *tex_bullet_player = NULL;
+static SDL_Texture *tex_bullet_enemy  = NULL;
+static SDL_Texture *tex_explosion     = NULL;
+
+/* 載入單張 PNG：嘗試多種工作目錄（exe 旁 / 專案根） */
+static SDL_Texture *load_sprite(SDL_Renderer *ren, const char *name)
+{
+    const char *candidates[2];
+    char path[512];
+    int i;
+
+    candidates[0] = "assets/sprites/%s";        /* 從 build\ 執行 */
+    candidates[1] = "build/assets/sprites/%s";  /* 從專案根執行 */
+
+    for (i = 0; i < 2; i++) {
+        SDL_Surface *surf;
+        SDL_snprintf(path, sizeof(path), candidates[i], name);
+        surf = IMG_Load(path);
+        if (surf) {
+            SDL_Texture *tex = SDL_CreateTextureFromSurface(ren, surf);
+            SDL_FreeSurface(surf);
+            if (tex) {
+                return tex;
+            }
+        }
+    }
+    fprintf(stderr, "Warning: failed to load sprite '%s' (%s)\n", name, IMG_GetError());
+    return NULL;
+}
+
+/* 有貼圖用貼圖，否則退回幾何圖形 */
+static void draw_rect(float x, float y, float w, float h,
+                      Uint8 r, Uint8 g, Uint8 b);
+
+static void draw_sprite_or_rect(SDL_Texture *tex, const Rect *src,
+                                Uint8 r, Uint8 g, Uint8 b)
+{
+    SDL_Rect rect;
+    rect.x = (int)src->x;
+    rect.y = (int)src->y;
+    rect.w = src->w;
+    rect.h = src->h;
+    if (tex) {
+        SDL_RenderCopy(g_renderer, tex, NULL, &rect);
+    } else {
+        draw_rect(src->x, src->y, (float)src->w, (float)src->h, r, g, b);
+    }
+}
 
 /* ---------- 音效 ---------- */
 #define AUDIO_RATE    22050
@@ -167,6 +222,17 @@ bool assets_init(void)
         return false;
     }
 
+    if ((IMG_Init(IMG_INIT_PNG) & IMG_INIT_PNG) == 0) {
+        fprintf(stderr, "IMG_Init failed: %s (sprites disabled)\n", IMG_GetError());
+    }
+
+    tex_player        = load_sprite(g_renderer, "player.png");
+    tex_enemy_basic   = load_sprite(g_renderer, "enemy_basic.png");
+    tex_enemy_fast    = load_sprite(g_renderer, "enemy_fast.png");
+    tex_bullet_player = load_sprite(g_renderer, "bullet_player.png");
+    tex_bullet_enemy  = load_sprite(g_renderer, "bullet_enemy.png");
+    tex_explosion     = load_sprite(g_renderer, "explosion.png");
+
     if (TTF_Init() == 0) {
         g_font = TTF_OpenFont("C:/Windows/Fonts/arial.ttf", 20);
         if (!g_font) {
@@ -183,6 +249,14 @@ bool assets_init(void)
 
 void assets_cleanup(void)
 {
+    if (tex_player)        { SDL_DestroyTexture(tex_player);        tex_player = NULL; }
+    if (tex_enemy_basic)   { SDL_DestroyTexture(tex_enemy_basic);   tex_enemy_basic = NULL; }
+    if (tex_enemy_fast)    { SDL_DestroyTexture(tex_enemy_fast);    tex_enemy_fast = NULL; }
+    if (tex_bullet_player) { SDL_DestroyTexture(tex_bullet_player); tex_bullet_player = NULL; }
+    if (tex_bullet_enemy)  { SDL_DestroyTexture(tex_bullet_enemy);  tex_bullet_enemy = NULL; }
+    if (tex_explosion)     { SDL_DestroyTexture(tex_explosion);     tex_explosion = NULL; }
+    IMG_Quit();
+
     if (g_font) {
         TTF_CloseFont(g_font);
         g_font = NULL;
@@ -307,12 +381,7 @@ void render_player(const Player *player)
     if (!player->alive) {
         return;
     }
-    /* 機身 */
-    draw_rect(player->rect.x, player->rect.y,
-              player->rect.w, player->rect.h, 60, 160, 255);
-    /* 座艙 */
-    draw_rect(player->rect.x + player->rect.w / 2.0f - 4,
-              player->rect.y + 4, 8, 8, 200, 230, 255);
+    draw_sprite_or_rect(tex_player, &player->rect, 60, 160, 255);
 }
 
 void render_bullets(const Bullet bullets[], int count)
@@ -324,9 +393,9 @@ void render_bullets(const Bullet bullets[], int count)
             continue;
         }
         if (b->owner == BULLET_OWNER_PLAYER) {
-            draw_rect(b->rect.x, b->rect.y, b->rect.w, b->rect.h, 255, 230, 80);
+            draw_sprite_or_rect(tex_bullet_player, &b->rect, 255, 230, 80);
         } else {
-            draw_rect(b->rect.x, b->rect.y, b->rect.w, b->rect.h, 255, 120, 80);
+            draw_sprite_or_rect(tex_bullet_enemy, &b->rect, 255, 120, 80);
         }
     }
 }
@@ -340,9 +409,9 @@ void render_enemies(const Enemy enemies[], int count)
             continue;
         }
         if (e->type == ENEMY_TYPE_FAST) {
-            draw_rect(e->rect.x, e->rect.y, e->rect.w, e->rect.h, 255, 90, 90);
+            draw_sprite_or_rect(tex_enemy_fast, &e->rect, 255, 90, 90);
         } else {
-            draw_rect(e->rect.x, e->rect.y, e->rect.w, e->rect.h, 200, 60, 60);
+            draw_sprite_or_rect(tex_enemy_basic, &e->rect, 200, 60, 60);
         }
     }
 }
@@ -352,14 +421,17 @@ void render_explosions(const Explosion explosions[], int count)
     int i;
     for (i = 0; i < count; i++) {
         const Explosion *ex = &explosions[i];
+        Rect rect;
         int grow;
         if (!ex->active) {
             continue;
         }
         grow = ex->frame * 4;
-        draw_rect(ex->rect.x - grow, ex->rect.y - grow,
-                  ex->rect.w + grow * 2, ex->rect.h + grow * 2,
-                  255, 160, 40);
+        rect.x = ex->rect.x - grow;
+        rect.y = ex->rect.y - grow;
+        rect.w = ex->rect.w + grow * 2;
+        rect.h = ex->rect.h + grow * 2;
+        draw_sprite_or_rect(tex_explosion, &rect, 255, 160, 40);
     }
 }
 
