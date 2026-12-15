@@ -6,6 +6,13 @@
 #include "game.h"
 #include "internal.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 /* =========================
  * 美術與音效（feature/art-sound 分支）
  * 負責：視窗/渲染、文字、圖形、音效/BGM
@@ -26,17 +33,47 @@ static SDL_Texture *tex_bullet_player = NULL;
 static SDL_Texture *tex_bullet_enemy  = NULL;
 static SDL_Texture *tex_explosion     = NULL;
 
-/* 載入單張 PNG：嘗試多種工作目錄（exe 旁 / 專案根） */
+/* 載入單張 PNG：嘗試多種位置（cwd 相对 / 專案根 / exe 所在目錄） */
 static SDL_Texture *load_sprite(SDL_Renderer *ren, const char *name)
 {
-    const char *candidates[2];
+    const char *candidates[3];
     char path[512];
+    char exe_assets[512];
+    int ncand = 2;
     int i;
 
     candidates[0] = "assets/sprites/%s";        /* 從 build\ 執行 */
     candidates[1] = "build/assets/sprites/%s";  /* 從專案根執行 */
+    exe_assets[0] = '\0';
 
-    for (i = 0; i < 2; i++) {
+#ifdef _WIN32
+    {
+        /* exe 所在目錄：雙擊執行檔時不管工作目錄為何都能找到資源。
+         * 用 W 版取 Wide 路徑再轉 UTF-8，避免中文(username)路徑
+         * 經 ANSI 代碼頁損壞（SDL 路徑一律以 UTF-8 解讀）。 */
+        wchar_t wbase[512];
+        char base[1024];
+        char *slash;
+        DWORD n = GetModuleFileNameW(NULL, wbase,
+                                     (DWORD)(sizeof(wbase) / sizeof(wbase[0]) - 1));
+        if (n > 0 && n < sizeof(wbase) / sizeof(wbase[0])) {
+            wbase[n] = L'\0';
+            if (WideCharToMultiByte(CP_UTF8, 0, wbase, -1, base,
+                                    (int)sizeof(base), NULL, NULL) > 0) {
+                slash = strrchr(base, '\\');
+                if (slash) {
+                    *slash = '\0';
+                    SDL_snprintf(exe_assets, sizeof(exe_assets),
+                                 "%s/assets/sprites/%%s", base);
+                    candidates[2] = exe_assets;
+                    ncand = 3;
+                }
+            }
+        }
+    }
+#endif
+
+    for (i = 0; i < ncand; i++) {
         SDL_Surface *surf;
         SDL_snprintf(path, sizeof(path), candidates[i], name);
         surf = IMG_Load(path);
