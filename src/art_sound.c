@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include <SDL.h>
 #include <SDL_ttf.h>
 #include <SDL_image.h>
@@ -112,59 +113,191 @@ static void draw_sprite_or_rect(SDL_Texture *tex, const Rect *src,
 #define AUDIO_RATE    22050
 #define AUDIO_SAMPLES 1024
 
-static int  g_audio_ready = 0;
-static float g_phase = 0.0f;
+/* BGM：150 BPM，16 分音符為一步（2 小節循環） */
+#define BGM_BPM          150.0f
+#define BGM_STEPS        32
+#define BGM_STEP_SAMPLES ((Uint32)(AUDIO_RATE * 60.0f / BGM_BPM / 4.0f))
 
-/* 一次性音效狀態（射擊/爆炸） */
-static float  g_tone_freq = 0.0f;
-static float  g_tone_gain = 0.0f;
-static Uint32 g_tone_samples_left = 0;
+/* 一次性音效 Voice 池（射擊/爆炸可重疊播放） */
+#define MAX_VOICES 8
+
+typedef enum {
+    VOICE_OFF = 0,
+    VOICE_LASER,
+    VOICE_EXPLOSION,
+} VoiceType;
+
+typedef struct {
+    VoiceType type;
+    float     phase;         /* 振盪器相位 0..1 */
+    float     freq;          /* 起始頻率 */
+    float     gain;          /* 音量 */
+    Uint32    samples_left;  /* 剩餘取樣 */
+    Uint32    total;         /* 總取樣數 */
+    Uint32    noise;         /* 偽隨機狀態（爆炸用） */
+} Voice;
+
+static int   g_audio_ready = 0;
+static Voice g_voices[MAX_VOICES];
 
 /* BGM 狀態 */
 static int     g_bgm_on = 0;
-static Uint32  g_bgm_sample_pos = 0;
+static Uint32  g_bgm_step = 0;          /* 目前步 (0..BGM_STEPS-1) */
+static Uint32  g_bgm_step_samples = 0;  /* 目前步內取樣計數 */
+static float   g_mel_phase = 0.0f;      /* 主旋律相位 */
+static float   g_bass_phase = 0.0f;     /* 貝斯相位 */
+static float   g_kick_phase = 0.0f;     /* 大鼓相位 */
+static Uint32  g_noise = 0x12345678u;   /* 鼓聲偽隨機狀態 */
 
-/* 簡易 BGM 音符循環（0 代表靜音） */
-static const float g_bgm_notes[] = {
-    262.0f, 294.0f, 330.0f, 349.0f,
-    392.0f, 349.0f, 330.0f, 294.0f
+/* 主旋律（方波 lead），MIDI 音高，0 = 靜音。和聲走向 Am-F-G-Em */
+static const Uint8 g_melody[BGM_STEPS] = {
+    69, 72, 76, 72, 69, 72, 76, 81,   /* Am */
+    65, 69, 72, 69, 65, 69, 72, 77,   /* F  */
+    67, 71, 74, 71, 67, 71, 74, 79,   /* G  */
+    64, 67, 71, 67, 64, 67, 71, 76    /* Em */
 };
-#define BGM_NOTE_COUNT ((int)(sizeof(g_bgm_notes) / sizeof(g_bgm_notes[0])))
+
+/* 貝斯（低八度方波），根音＋八度跳動 */
+static const Uint8 g_bass[BGM_STEPS] = {
+    45, 45, 57, 45, 45, 45, 57, 45,   /* Am */
+    41, 41, 53, 41, 41, 41, 53, 41,   /* F  */
+    43, 43, 55, 43, 43, 43, 55, 43,   /* G  */
+    40, 40, 52, 40, 40, 40, 52, 40    /* Em */
+};
+
+/* MIDI 音高 -> 頻率 (A4=440Hz) */
+static float midi_to_freq(int midi)
+{
+    return 440.0f * powf(2.0f, (midi - 69) / 12.0f);
+}
+
+/* 音符包絡：快速起音後衰減至約 40% */
+static float note_env(float t)
+{
+    if (t < 0.08f) return t / 0.08f;
+    return 1.0f - 0.6f * (t - 0.08f) / 0.92f;
+}
+
+/* 偽隨機 -1..1（鼓聲/爆炸用） */
+static float next_noise(void)
+{
+    g_noise = (g_noise * 1103515245u + 12345u) & 0x7fffffffu;
+    return ((float)(g_noise & 0xffff) / 32768.0f) - 1.0f;
+}
 
 /* =========================
  * 音效引擎
  * ========================= */
 
+/* 渲染單一一次性音效Voice，回傳取樣值並遞減計數 */
+static float render_voice(Voice *v)
+{
+    float t = 1.0f - (float)v->samples_left / (float)v->total; /* 0..1 進度 */
+    float s = 0.0f;
+
+    if (v->type == VOICE_LASER) {
+        /* 激光：頻率由高往下掃描的方波 */
+        float f = v->freq * (1.0f - 0.75f * t);
+        v->phase += f / (float)AUDIO_RATE;
+        if (v->phase >= 1.0f) v->phase -= 1.0f;
+        float sq = (v->phase < 0.5f) ? 1.0f : -1.0f;
+        s = sq * v->gain * (1.0f - t);
+    } else if (v->type == VOICE_EXPLOSION) {
+        /* 爆炸：噪音爆響＋低頻撞擊，快速衰減 */
+        float n = next_noise();
+        float f = 150.0f * (1.0f - 0.7f * t);
+        v->phase += f / (float)AUDIO_RATE;
+        if (v->phase >= 1.0f) v->phase -= 1.0f;
+        float thump = (v->phase < 0.5f) ? 1.0f : -1.0f;
+        float env = 1.0f - t;
+        env *= env;
+        s = (n * 0.6f + thump * 0.5f) * v->gain * env;
+    }
+
+    v->samples_left--;
+    if (v->samples_left == 0) v->type = VOICE_OFF;
+    return s;
+}
+
+/* 渲染 BGM 一個取樣（主旋律＋貝斯＋鼓），並推進步進計數 */
+static float render_bgm(void)
+{
+    float s = 0.0f;
+    int step = (int)(g_bgm_step % BGM_STEPS);
+    int in_step = (int)(g_bgm_step_samples % BGM_STEP_SAMPLES);
+    float t = (float)in_step / (float)BGM_STEP_SAMPLES; /* 0..1 步內位置 */
+
+    /* 步進計數 */
+    g_bgm_step_samples++;
+    if (g_bgm_step_samples >= BGM_STEP_SAMPLES) {
+        g_bgm_step_samples = 0;
+        g_bgm_step++;
+    }
+
+    /* 主旋律（方波） */
+    Uint8 m = g_melody[step];
+    if (m) {
+        float f = midi_to_freq(m);
+        g_mel_phase += f / (float)AUDIO_RATE;
+        if (g_mel_phase >= 1.0f) g_mel_phase -= 1.0f;
+        float sq = (g_mel_phase < 0.5f) ? 1.0f : -1.0f;
+        s += sq * 0.09f * note_env(t);
+    }
+
+    /* 貝斯（低八度方波） */
+    Uint8 b = g_bass[step];
+    if (b) {
+        float f = midi_to_freq(b);
+        g_bass_phase += f / (float)AUDIO_RATE;
+        if (g_bass_phase >= 1.0f) g_bass_phase -= 1.0f;
+        float sq = (g_bass_phase < 0.5f) ? 1.0f : -1.0f;
+        s += sq * 0.12f;
+    }
+
+    /* 鼓：大鼓（每拍）／小鼓（反拍）／hi-hat（八分音符） */
+    if (step % 4 == 0) {
+        float f = 60.0f + 80.0f * (1.0f - t); /* 音高下滑 */
+        g_kick_phase += f / (float)AUDIO_RATE;
+        if (g_kick_phase >= 1.0f) g_kick_phase -= 1.0f;
+        float thump = (g_kick_phase < 0.5f) ? 1.0f : -1.0f;
+        s += thump * 0.18f * (1.0f - t);
+    }
+    if (step % 8 == 4) {
+        s += next_noise() * 0.10f * (1.0f - t);
+    }
+    if (step % 2 == 0) {
+        s += next_noise() * 0.04f * (1.0f - t);
+    }
+
+    return s;
+}
+
 static void audio_callback(void *userdata, Uint8 *stream, int len)
 {
     Sint16 *out = (Sint16 *)stream;
-    (void)userdata;
     int samples = len / 2;
     int i;
+    (void)userdata;
 
     for (i = 0; i < samples; i++) {
         float value = 0.0f;
+        int v;
 
-        if (g_tone_samples_left > 0 && g_tone_gain > 0.0f) {
-            /* 一次性音效優先 */
-            g_phase += g_tone_freq / (float)AUDIO_RATE;
-            if (g_phase >= 1.0f) {
-                g_phase -= 1.0f;
+        /* 疊加所有作用中的音效Voice */
+        for (v = 0; v < MAX_VOICES; v++) {
+            if (g_voices[v].type != VOICE_OFF) {
+                value += render_voice(&g_voices[v]);
             }
-            value = (g_phase < 0.5f) ? g_tone_gain : -g_tone_gain;
-            g_tone_samples_left--;
-        } else if (g_bgm_on) {
-            int note_idx = (int)((g_bgm_sample_pos / (AUDIO_RATE / 4)) % BGM_NOTE_COUNT);
-            float freq = g_bgm_notes[note_idx];
-            if (freq > 0.0f) {
-                g_phase += freq / (float)AUDIO_RATE;
-                if (g_phase >= 1.0f) {
-                    g_phase -= 1.0f;
-                }
-                value = (g_phase < 0.5f) ? 0.12f : -0.12f;
-            }
-            g_bgm_sample_pos++;
         }
+
+        /* 疊加 BGM */
+        if (g_bgm_on) {
+            value += render_bgm();
+        }
+
+        /* 限幅避免破音 */
+        if (value > 1.0f) value = 1.0f;
+        if (value < -1.0f) value = -1.0f;
 
         out[i] = (Sint16)(value * 32767.0f);
     }
@@ -188,6 +321,7 @@ bool audio_init(void)
     }
 
     g_audio_ready = 1;
+    memset(g_voices, 0, sizeof(g_voices));
     SDL_PauseAudio(0);
     return true;
 }
@@ -200,27 +334,47 @@ void audio_cleanup(void)
     }
 }
 
+/* 觸發一個一次性音效Voice（無空閒槽則占用第一槽） */
+static void play_voice(VoiceType type, float freq, float gain, float seconds)
+{
+    int i, slot = -1;
+    Voice *v;
+
+    if (!g_audio_ready) return;
+
+    for (i = 0; i < MAX_VOICES; i++) {
+        if (g_voices[i].type == VOICE_OFF) { slot = i; break; }
+    }
+    if (slot < 0) slot = 0; /* 全滿：覆蓋第一槽 */
+
+    v = &g_voices[slot];
+    v->type = type;
+    v->freq = freq;
+    v->gain = gain;
+    v->total = (Uint32)(AUDIO_RATE * seconds);
+    v->samples_left = v->total;
+    v->phase = 0.0f;
+}
+
 void audio_play_shoot(void)
 {
-    if (!g_audio_ready) return;
-    g_tone_freq = 880.0f;
-    g_tone_gain = 0.25f;
-    g_tone_samples_left = (Uint32)(AUDIO_RATE * 0.05); /* 50ms */
+    play_voice(VOICE_LASER, 1200.0f, 0.22f, 0.08f);
 }
 
 void audio_play_explosion(void)
 {
-    if (!g_audio_ready) return;
-    g_tone_freq = 120.0f;
-    g_tone_gain = 0.35f;
-    g_tone_samples_left = (Uint32)(AUDIO_RATE * 0.15); /* 150ms */
+    play_voice(VOICE_EXPLOSION, 150.0f, 0.40f, 0.30f);
 }
 
 void audio_play_bgm(void)
 {
     if (!g_audio_ready) return;
     g_bgm_on = 1;
-    g_bgm_sample_pos = 0;
+    g_bgm_step = 0;
+    g_bgm_step_samples = 0;
+    g_mel_phase = 0.0f;
+    g_bass_phase = 0.0f;
+    g_kick_phase = 0.0f;
 }
 
 void audio_stop_bgm(void)
