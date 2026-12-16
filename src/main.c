@@ -3,7 +3,7 @@
 
 int main(int argc, char *argv[])
 {
-    Game game;
+    Game game = {0};   /* 零初始化：boss_mode 預設為 BOSS_MODE_NORMAL(0) */
 
     (void)argc;
     (void)argv;

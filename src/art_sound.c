@@ -1,5 +1,9 @@
+#define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
 #include <string.h>
+#include <stdarg.h>
+#include <math.h>
+#include <stdlib.h>
 #include <SDL.h>
 #include <SDL_ttf.h>
 #include <SDL_image.h>
@@ -7,118 +11,79 @@
 #include "internal.h"
 
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
+#include <imm.h>
+#include <SDL_syswm.h>
 #endif
 
 /* =========================
  * 美術與音效（feature/art-sound 分支）
  * 負責：視窗/渲染、文字、圖形、音效/BGM
- * 以 sprite PNG（build\assets\sprites）+ 系統字型呈現，
- * 貼圖載入失敗時退回幾何圖形
+ * 目前以幾何圖形 + 系統字型呈現，方便替換成sprite/資源
  * ========================= */
 
 /* ---------- 影片/文字 ---------- */
 static SDL_Window   *g_window   = NULL;
 static SDL_Renderer *g_renderer = NULL;
 static TTF_Font     *g_font     = NULL;
+static SDL_Texture  *g_offscreen = NULL;  /* 離線圖層：畫面震動時先畫這裡再偏移貼上 */
 
-/* ---------- Sprite 貼圖 ---------- */
-static SDL_Texture *tex_player        = NULL;
-static SDL_Texture *tex_enemy_basic   = NULL;
-static SDL_Texture *tex_enemy_fast    = NULL;
-static SDL_Texture *tex_bullet_player = NULL;
-static SDL_Texture *tex_bullet_enemy  = NULL;
-static SDL_Texture *tex_explosion     = NULL;
+/* --- 文字快取：避免每幀重新點陣化字型 + 上傳/摧毀紋理（效能優化） ---
+ * 相同文字+大小+顏色的呼叫會直接重用已建好的紋理；
+ * 快取額滿時以 LRU（最久未使用）淘汰。 */
+#define TEXT_CACHE_SIZE 128
+#define TEXT_CACHE_LEN  128
 
-/* 載入單張 PNG：嘗試多種位置（cwd 相对 / 專案根 / exe 所在目錄） */
-static SDL_Texture *load_sprite(SDL_Renderer *ren, const char *name)
-{
-    const char *candidates[3];
-    char path[512];
-    char exe_assets[512];
-    int ncand = 2;
-    int i;
+typedef struct {
+    char text[TEXT_CACHE_LEN];
+    int size;
+    Uint8 r, g, b;
+    SDL_Texture *tex;
+    int w, h;
+    unsigned int used;      /* LRU 時間戳 */
+} TextCacheEntry;
 
-    candidates[0] = "assets/sprites/%s";        /* 從 build\ 執行 */
-    candidates[1] = "build/assets/sprites/%s";  /* 從專案根執行 */
-    exe_assets[0] = '\0';
+static TextCacheEntry g_text_cache[TEXT_CACHE_SIZE];
+static unsigned int g_text_clock = 0;
+static int g_last_font_size = -1;   /* 避免重複呼叫 TTF_SetFontSize（會使字型快取失效） */
 
-#ifdef _WIN32
-    {
-        /* exe 所在目錄：雙擊執行檔時不管工作目錄為何都能找到資源。
-         * 用 W 版取 Wide 路徑再轉 UTF-8，避免中文(username)路徑
-         * 經 ANSI 代碼頁損壞（SDL 路徑一律以 UTF-8 解讀）。 */
-        wchar_t wbase[512];
-        char base[1024];
-        char *slash;
-        DWORD n = GetModuleFileNameW(NULL, wbase,
-                                     (DWORD)(sizeof(wbase) / sizeof(wbase[0]) - 1));
-        if (n > 0 && n < sizeof(wbase) / sizeof(wbase[0])) {
-            wbase[n] = L'\0';
-            if (WideCharToMultiByte(CP_UTF8, 0, wbase, -1, base,
-                                    (int)sizeof(base), NULL, NULL) > 0) {
-                slash = strrchr(base, '\\');
-                if (slash) {
-                    *slash = '\0';
-                    SDL_snprintf(exe_assets, sizeof(exe_assets),
-                                 "%s/assets/sprites/%%s", base);
-                    candidates[2] = exe_assets;
-                    ncand = 3;
-                }
-            }
-        }
-    }
-#endif
+/* ---------- 圖形 sprite（PNG，透明背景） ---------- */
+static SDL_Texture *g_tex_player          = NULL;
+static SDL_Texture *g_tex_bullet_player   = NULL;
+static SDL_Texture *g_tex_bullet_enemy    = NULL;
+static SDL_Texture *g_tex_enemy_basic     = NULL;
+static SDL_Texture *g_tex_enemy_fast      = NULL;
+static SDL_Texture *g_tex_enemy_tank      = NULL;
+static SDL_Texture *g_tex_explosion       = NULL;
+static SDL_Texture *g_tex_boss[TOTAL_STAGES] = { NULL };  /* 5 關 Boss 圖 */
 
-    for (i = 0; i < ncand; i++) {
-        SDL_Surface *surf;
-        SDL_snprintf(path, sizeof(path), candidates[i], name);
-        surf = IMG_Load(path);
-        if (surf) {
-            SDL_Texture *tex = SDL_CreateTextureFromSurface(ren, surf);
-            SDL_FreeSurface(surf);
-            if (tex) {
-                return tex;
-            }
-        }
-    }
-    fprintf(stderr, "Warning: failed to load sprite '%s' (%s)\n", name, IMG_GetError());
-    return NULL;
-}
-
-/* 有貼圖用貼圖，否則退回幾何圖形 */
-static void draw_rect(float x, float y, float w, float h,
-                      Uint8 r, Uint8 g, Uint8 b);
-
-static void draw_sprite_or_rect(SDL_Texture *tex, const Rect *src,
-                                Uint8 r, Uint8 g, Uint8 b)
-{
-    SDL_Rect rect;
-    rect.x = (int)src->x;
-    rect.y = (int)src->y;
-    rect.w = src->w;
-    rect.h = src->h;
-    if (tex) {
-        SDL_RenderCopy(g_renderer, tex, NULL, &rect);
-    } else {
-        draw_rect(src->x, src->y, (float)src->w, (float)src->h, r, g, b);
-    }
-}
+#define EXPLOSION_FRAME_W 64   /* 爆炸圖條：9 格、每格 64x64 */
 
 /* ---------- 音效 ---------- */
 #define AUDIO_RATE    22050
 #define AUDIO_SAMPLES 1024
 
 static int  g_audio_ready = 0;
+static int  g_audio_channels = 1;   /* SDL 實際開啟的聲道數（1=mono, 2=stereo） */
 static float g_phase = 0.0f;
 
 /* 一次性音效狀態（射擊/爆炸） */
 static float  g_tone_freq = 0.0f;
 static float  g_tone_gain = 0.0f;
 static Uint32 g_tone_samples_left = 0;
+
+/* 第二音效通道（Boss 爆炸轟鳴：頻率由高掃到低，模擬爆炸墜落感） */
+static float  g_tone2_phase = 0.0f;
+static float  g_tone2_freq = 0.0f;
+static float  g_tone2_freq_end = 0.0f;  /* 頻率掃描終點（與 freq 之間做線性掃描） */
+static float  g_tone2_gain = 0.0f;
+static Uint32 g_tone2_samples_left = 0;
+static Uint32 g_tone2_total = 0;   /* 用於衰減計算 */
+
+/* 第三音效通道（雜訊碎裂聲：白雜訊 × 衰減，給爆炸「劈啪」的碎片感） */
+static Uint32 g_noise_samples_left = 0;
+static Uint32 g_noise_total = 0;
+static Uint32 g_noise_seed = 88886666u;
 
 /* BGM 狀態 */
 static int     g_bgm_on = 0;
@@ -132,6 +97,24 @@ static const float g_bgm_notes[] = {
 #define BGM_NOTE_COUNT ((int)(sizeof(g_bgm_notes) / sizeof(g_bgm_notes[0])))
 
 /* =========================
+ * 除錯記錄（寫到 build\input.log）
+ * ========================= */
+void dbg_log(const char *fmt, ...)
+{
+    FILE *f;
+    va_list args;
+
+    f = fopen("C:/Thunder fighter/build/input.log", "a");
+    if (!f) {
+        return;
+    }
+    va_start(args, fmt);
+    vfprintf(f, fmt, args);
+    va_end(args);
+    fclose(f);
+}
+
+/* =========================
  * 音效引擎
  * ========================= */
 
@@ -139,21 +122,52 @@ static void audio_callback(void *userdata, Uint8 *stream, int len)
 {
     Sint16 *out = (Sint16 *)stream;
     (void)userdata;
-    int samples = len / 2;
-    int i;
+    int frames = len / (2 * g_audio_channels);  /* 每個 frame 有 channels 個 16-bit 取樣 */
+    int i, c;
 
-    for (i = 0; i < samples; i++) {
+    for (i = 0; i < frames; i++) {
         float value = 0.0f;
 
+        /* 通道 1：一次性音效（射擊/一般爆炸） */
         if (g_tone_samples_left > 0 && g_tone_gain > 0.0f) {
-            /* 一次性音效優先 */
             g_phase += g_tone_freq / (float)AUDIO_RATE;
             if (g_phase >= 1.0f) {
                 g_phase -= 1.0f;
             }
             value = (g_phase < 0.5f) ? g_tone_gain : -g_tone_gain;
             g_tone_samples_left--;
-        } else if (g_bgm_on) {
+        }
+
+        /* 通道 2：Boss 爆炸「轟」聲——頻率由高掃到低（如 200Hz→45Hz），
+           隨時間衰減做出「爆炸回落」感。掃描比固定低頻明顯得多，
+           筆電/喇叭也聽得到 */
+        if (g_tone2_samples_left > 0 && g_tone2_gain > 0.0f) {
+            float decay = (float)g_tone2_samples_left / (float)g_tone2_total;
+            float g2 = g_tone2_gain * decay;
+            float prog = 1.0f - decay;   /* 0 → 1 */
+            float freq = g_tone2_freq
+                       + (g_tone2_freq_end - g_tone2_freq) * prog;
+            g_tone2_phase += freq / (float)AUDIO_RATE;
+            if (g_tone2_phase >= 1.0f) {
+                g_tone2_phase -= 1.0f;
+            }
+            value += (g_tone2_phase < 0.5f) ? g2 : -g2;
+            g_tone2_samples_left--;
+        }
+
+        /* 通道 3：雜訊碎裂聲（白雜訊、平方衰減）——爆炸的「劈啪」碎片感 */
+        if (g_noise_samples_left > 0) {
+            float decay = (float)g_noise_samples_left / (float)g_noise_total;
+            g_noise_seed = g_noise_seed * 1103515245u + 12345u;
+            float n = (float)((g_noise_seed >> 16) & 0x7FFFu) / 16384.0f
+                    - 1.0f;   /* -1.0 ~ 1.0 */
+            value += n * 0.50f * decay * decay;
+            g_noise_samples_left--;
+        }
+
+        /* BGM：僅當三個音效通道都靜默時播放 */
+        if (g_tone_samples_left == 0 && g_tone2_samples_left == 0
+            && g_noise_samples_left == 0 && g_bgm_on) {
             int note_idx = (int)((g_bgm_sample_pos / (AUDIO_RATE / 4)) % BGM_NOTE_COUNT);
             float freq = g_bgm_notes[note_idx];
             if (freq > 0.0f) {
@@ -166,7 +180,10 @@ static void audio_callback(void *userdata, Uint8 *stream, int len)
             g_bgm_sample_pos++;
         }
 
-        out[i] = (Sint16)(value * 32767.0f);
+        /* 將產生的值寫入所有聲道（mono 或 stereo 都正確） */
+        for (c = 0; c < g_audio_channels; c++) {
+            out[i * g_audio_channels + c] = (Sint16)(value * 32767.0f);
+        }
     }
 }
 
@@ -184,11 +201,15 @@ bool audio_init(void)
     if (SDL_OpenAudio(&want, &have) < 0) {
         /* 無音效裝置：遊戲仍可執行（無聲） */
         g_audio_ready = 0;
+        dbg_log("audio_init: SDL_OpenAudio FAILED (%s)\n", SDL_GetError());
         return false;
     }
 
     g_audio_ready = 1;
+    g_audio_channels = have.channels;
     SDL_PauseAudio(0);
+    dbg_log("audio_init: OK freq=%d format=0x%04x channels=%d samples=%d\n",
+            have.freq, have.format, have.channels, have.samples);
     return true;
 }
 
@@ -216,6 +237,39 @@ void audio_play_explosion(void)
     g_tone_samples_left = (Uint32)(AUDIO_RATE * 0.15); /* 150ms */
 }
 
+void audio_play_boss_explosion(void)
+{
+    if (!g_audio_ready) {
+        dbg_log("boss_explosion: NOT played (audio not ready)\n");
+        return;
+    }
+    dbg_log("boss_explosion: playing 3-layer sound\n");
+    /* 通道 1：中頻「劈」聲（短促開場，先聲奪人） */
+    g_tone_freq = 320.0f;
+    g_tone_gain = 0.35f;
+    g_tone_samples_left = (Uint32)(AUDIO_RATE * 0.10); /* 100ms */
+
+    /* 通道 2：低頻「轟」聲——200Hz 掃描到 45Hz（1 秒、漸弱），
+       頻率掃描讓爆炸有「墜落」的重量感，而且比固定 50Hz 明顯得多 */
+    g_tone2_freq = 200.0f;
+    g_tone2_freq_end = 45.0f;
+    g_tone2_gain = 0.60f;
+    g_tone2_total = (Uint32)(AUDIO_RATE * 1.00);      /* 1000ms */
+    g_tone2_samples_left = g_tone2_total;
+
+    /* 通道 3：雜訊碎裂聲（350ms、平方衰減）——爆炸碎片的「劈啪」聲 */
+    g_noise_total = (Uint32)(AUDIO_RATE * 0.35);
+    g_noise_samples_left = g_noise_total;
+}
+
+void audio_play_powerup(void)
+{
+    if (!g_audio_ready) return;
+    g_tone_freq = 1200.0f;
+    g_tone_gain = 0.20f;
+    g_tone_samples_left = (Uint32)(AUDIO_RATE * 0.10); /* 100ms */
+}
+
 void audio_play_bgm(void)
 {
     if (!g_audio_ready) return;
@@ -231,6 +285,47 @@ void audio_stop_bgm(void)
 /* =========================
  * 影片/資源
  * ========================= */
+
+/* 載入 sprite：先試 assets/...，再試 ../assets/...
+ * （exe 在 build\ 執行時，../assets 才找得到） */
+static SDL_Texture *load_sprite(const char *name)
+{
+    SDL_Texture *tex;
+    char path[256];
+
+    SDL_snprintf(path, sizeof(path), "assets/sprites/%s", name);
+    tex = IMG_LoadTexture(g_renderer, path);
+    if (!tex) {
+        SDL_snprintf(path, sizeof(path), "../assets/sprites/%s", name);
+        tex = IMG_LoadTexture(g_renderer, path);
+    }
+#ifdef _WIN32
+    /* 第三線：exe 所在資料夾（無論從哪裡啟動都找得到圖片）。
+       注意：SDL 路徑要用 UTF-8，必須走寬字元再轉 UTF-8，
+       否則中文資料夾名（如「初版雷霆戰機」）會變亂碼而載入失敗。 */
+    if (!tex) {
+        wchar_t wexe[MAX_PATH];
+        if (GetModuleFileNameW(NULL, wexe, MAX_PATH)) {
+            wchar_t *slash = wcsrchr(wexe, L'\\');
+            if (slash) {
+                *slash = L'\0';
+                char utf8[MAX_PATH * 4];
+                if (WideCharToMultiByte(CP_UTF8, 0, wexe, -1,
+                                        utf8, sizeof(utf8), NULL, NULL) > 0) {
+                    SDL_snprintf(path, sizeof(path),
+                                 "%s/assets/sprites/%s", utf8, name);
+                    tex = IMG_LoadTexture(g_renderer, path);
+                }
+            }
+        }
+    }
+#endif
+    if (!tex) {
+        fprintf(stderr, "IMG_LoadTexture failed for %s: %s\n",
+                name, IMG_GetError());
+    }
+    return tex;
+}
 
 bool assets_init(void)
 {
@@ -249,6 +344,27 @@ bool assets_init(void)
         return false;
     }
 
+    /* 把視窗拉到最前面並取得鍵盤焦點 */
+    SDL_RaiseWindow(g_window);
+
+#ifdef _WIN32
+    /* 停用輸入法（IME）：避免中文輸入法攔截 Space / P 等按鍵。
+     * 這是「遊戲按鍵失效」最常見的原因。 */
+    {
+        SDL_SysWMinfo wmi;
+        SDL_VERSION(&wmi.version);
+        if (SDL_GetWindowWMInfo(g_window, &wmi) &&
+            wmi.subsystem == SDL_SYSWM_WINDOWS) {
+            HWND hwnd = (HWND)wmi.info.win.window;
+            HIMC hPrev = ImmAssociateContext(hwnd, NULL);
+            dbg_log("IME disabled for hwnd=%p (prev IMC=%p)\n",
+                    (void *)hwnd, (void *)hPrev);
+        } else {
+            dbg_log("SDL_GetWindowWMInfo failed: %s\n", SDL_GetError());
+        }
+    }
+#endif
+
     g_renderer = SDL_CreateRenderer(g_window, -1,
                                     SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!g_renderer) {
@@ -259,16 +375,36 @@ bool assets_init(void)
         return false;
     }
 
-    if ((IMG_Init(IMG_INIT_PNG) & IMG_INIT_PNG) == 0) {
-        fprintf(stderr, "IMG_Init failed: %s (sprites disabled)\n", IMG_GetError());
+    /* 建立離線圖層（與視窗同尺寸），供「畫面震動」效果使用 */
+    g_offscreen = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888,
+                                    SDL_TEXTUREACCESS_TARGET,
+                                    SCREEN_WIDTH, SCREEN_HEIGHT);
+    if (!g_offscreen) {
+        fprintf(stderr, "SDL_CreateTexture (offscreen) failed: %s (shake disabled)\n",
+                SDL_GetError());
     }
 
-    tex_player        = load_sprite(g_renderer, "player.png");
-    tex_enemy_basic   = load_sprite(g_renderer, "enemy_basic.png");
-    tex_enemy_fast    = load_sprite(g_renderer, "enemy_fast.png");
-    tex_bullet_player = load_sprite(g_renderer, "bullet_player.png");
-    tex_bullet_enemy  = load_sprite(g_renderer, "bullet_enemy.png");
-    tex_explosion     = load_sprite(g_renderer, "explosion.png");
+    /* 初始化 SDL2_image 並載入所有 sprite（PNG） */
+    if ((IMG_Init(IMG_INIT_PNG) & IMG_INIT_PNG) == 0) {
+        fprintf(stderr, "IMG_Init failed: %s (sprites disabled)\n",
+                IMG_GetError());
+    } else {
+        g_tex_player        = load_sprite("player.png");
+        g_tex_bullet_player = load_sprite("bullet_player.png");
+        g_tex_bullet_enemy  = load_sprite("bullet_enemy.png");
+        g_tex_enemy_basic   = load_sprite("enemy_basic.png");
+        g_tex_enemy_fast    = load_sprite("enemy_fast.png");
+        g_tex_enemy_tank    = load_sprite("enemy_tank.png");
+        g_tex_explosion     = load_sprite("explosion.png");
+        {
+            int i;
+            char name[16];
+            for (i = 0; i < TOTAL_STAGES; i++) {
+                SDL_snprintf(name, sizeof(name), "boss%d.png", i);
+                g_tex_boss[i] = load_sprite(name);
+            }
+        }
+    }
 
     if (TTF_Init() == 0) {
         g_font = TTF_OpenFont("C:/Windows/Fonts/arial.ttf", 20);
@@ -286,12 +422,30 @@ bool assets_init(void)
 
 void assets_cleanup(void)
 {
-    if (tex_player)        { SDL_DestroyTexture(tex_player);        tex_player = NULL; }
-    if (tex_enemy_basic)   { SDL_DestroyTexture(tex_enemy_basic);   tex_enemy_basic = NULL; }
-    if (tex_enemy_fast)    { SDL_DestroyTexture(tex_enemy_fast);    tex_enemy_fast = NULL; }
-    if (tex_bullet_player) { SDL_DestroyTexture(tex_bullet_player); tex_bullet_player = NULL; }
-    if (tex_bullet_enemy)  { SDL_DestroyTexture(tex_bullet_enemy);  tex_bullet_enemy = NULL; }
-    if (tex_explosion)     { SDL_DestroyTexture(tex_explosion);     tex_explosion = NULL; }
+    if (g_tex_player)        { SDL_DestroyTexture(g_tex_player);        g_tex_player = NULL; }
+    if (g_tex_bullet_player) { SDL_DestroyTexture(g_tex_bullet_player); g_tex_bullet_player = NULL; }
+    if (g_tex_bullet_enemy)  { SDL_DestroyTexture(g_tex_bullet_enemy);  g_tex_bullet_enemy = NULL; }
+    if (g_tex_enemy_basic)   { SDL_DestroyTexture(g_tex_enemy_basic);   g_tex_enemy_basic = NULL; }
+    if (g_tex_enemy_fast)    { SDL_DestroyTexture(g_tex_enemy_fast);    g_tex_enemy_fast = NULL; }
+    if (g_tex_enemy_tank)    { SDL_DestroyTexture(g_tex_enemy_tank);    g_tex_enemy_tank = NULL; }
+    if (g_tex_explosion)     { SDL_DestroyTexture(g_tex_explosion);     g_tex_explosion = NULL; }
+    {
+        int i;
+        for (i = 0; i < TOTAL_STAGES; i++) {
+            if (g_tex_boss[i]) { SDL_DestroyTexture(g_tex_boss[i]); g_tex_boss[i] = NULL; }
+        }
+    }
+
+    /* 文字快取 */
+    {
+        int i;
+        for (i = 0; i < TEXT_CACHE_SIZE; i++) {
+            if (g_text_cache[i].tex) {
+                SDL_DestroyTexture(g_text_cache[i].tex);
+                g_text_cache[i].tex = NULL;
+            }
+        }
+    }
     IMG_Quit();
 
     if (g_font) {
@@ -325,6 +479,15 @@ bool art_events_pump(Game *game)
             game->running = false;
             return false;
         }
+
+        /* 記錄按鍵事件（僅初次按下/放開，不記系統重複） */
+        if ((event.type == SDL_KEYDOWN || event.type == SDL_KEYUP) &&
+            !event.key.repeat) {
+            dbg_log("event=%-7s scancode=%-3d sym=%d\n",
+                    (event.type == SDL_KEYDOWN) ? "KEYDOWN" : "KEYUP",
+                    (int)event.key.keysym.scancode,
+                    (int)event.key.keysym.sym);
+        }
     }
     return true;
 }
@@ -345,14 +508,92 @@ static void draw_rect(float x, float y, float w, float h,
     SDL_RenderFillRect(g_renderer, &rect);
 }
 
+/* 計算 sprite 貼入 rect 後的 dst 矩形（維持長寬比、置中） */
+static void fit_sprite_dst(SDL_Texture *tex, Rect rect, SDL_Rect *dst)
+{
+    int tw = 0, th = 0;
+    float scale;
+    int dw, dh;
+    SDL_Rect box;
+
+    box.x = (int)rect.x;
+    box.y = (int)rect.y;
+    box.w = rect.w;
+    box.h = rect.h;
+
+    SDL_QueryTexture(tex, NULL, NULL, &tw, &th);
+    if (tw <= 0 || th <= 0 || box.w <= 0 || box.h <= 0) {
+        dst->x = box.x;
+        dst->y = box.y;
+        dst->w = box.w;
+        dst->h = box.h;
+        return;
+    }
+
+    if ((float)tw / (float)th > (float)box.w / (float)box.h) {
+        scale = (float)box.h / (float)th;
+    } else {
+        scale = (float)box.w / (float)tw;
+    }
+    dw = (int)(tw * scale);
+    dh = (int)(th * scale);
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+
+    dst->x = box.x + (box.w - dw) / 2;
+    dst->y = box.y + (box.h - dh) / 2;
+    dst->w = dw;
+    dst->h = dh;
+}
+
+/* 將 sprite 貼到 rect 內：維持長寬比、置中。
+ * 若 texture 載入失敗，改畫色塊（fallback）。
+ * 參數 rect 為遊戲內的 Rect（x/y 為 float），內部轉成 SDL_Rect。 */
+static void draw_sprite_fitted(SDL_Texture *tex, Rect rect,
+                               Uint8 r, Uint8 g, Uint8 b)
+{
+    SDL_Rect dst;
+
+    if (!tex) {
+        draw_rect(rect.x, rect.y, rect.w, rect.h, r, g, b);
+        return;
+    }
+
+    fit_sprite_dst(tex, rect, &dst);
+    SDL_RenderCopy(g_renderer, tex, NULL, &dst);
+}
+
+/* 從爆炸圖條取一格播放（9 格、每格 32x32） */
+static void draw_explosion_frame(SDL_Texture *tex, Rect rect, int frame)
+{
+    SDL_Rect src, dst;
+
+    if (!tex) {
+        draw_rect(rect.x, rect.y, rect.w, rect.h, 255, 160, 40);
+        return;
+    }
+    if (frame < 0) frame = 0;
+
+    src.x = frame * EXPLOSION_FRAME_W;
+    src.y = 0;
+    src.w = EXPLOSION_FRAME_W;
+    src.h = EXPLOSION_FRAME_W;
+    dst.x = (int)rect.x;
+    dst.y = (int)rect.y;
+    dst.w = rect.w;
+    dst.h = rect.h;
+    SDL_RenderCopy(g_renderer, tex, &src, &dst);
+}
+
 static void draw_text(const char *text, int x, int y, int size,
                       Uint8 r, Uint8 g, Uint8 b, bool center)
 {
     SDL_Surface *surf;
-    SDL_Texture *tex;
     SDL_Color color;
     SDL_Rect dst;
+    TextCacheEntry *entry = NULL;
     int w, h;
+    int i;
 
     if (!g_font) {
         /* 字型 unavailable：以占位長條呈現 */
@@ -366,25 +607,83 @@ static void draw_text(const char *text, int x, int y, int size,
         return;
     }
 
-    TTF_SetFontSize(g_font, size);
-    color.r = r;
-    color.g = g;
-    color.b = b;
-    color.a = 255;
+    g_text_clock++;
 
-    surf = TTF_RenderUTF8_Blended(g_font, text, color);
-    if (!surf) {
-        return;
+    /* 1. 在快取中尋找相同（文字、大小、顏色）的條目 */
+    for (i = 0; i < TEXT_CACHE_SIZE; i++) {
+        if (g_text_cache[i].tex &&
+            g_text_cache[i].size == size &&
+            g_text_cache[i].r == r &&
+            g_text_cache[i].g == g &&
+            g_text_cache[i].b == b &&
+            strcmp(g_text_cache[i].text, text) == 0) {
+            entry = &g_text_cache[i];
+            break;
+        }
     }
 
-    tex = SDL_CreateTextureFromSurface(g_renderer, surf);
-    w = surf->w;
-    h = surf->h;
-    SDL_FreeSurface(surf);
+    /* 2. 未命中：點陣化文字、建立紋理、存入快取 */
+    if (!entry) {
+        SDL_Texture *tex;
 
-    if (!tex) {
-        return;
+        if (g_last_font_size != size) {
+            TTF_SetFontSize(g_font, size);
+            g_last_font_size = size;
+        }
+        color.r = r;
+        color.g = g;
+        color.b = b;
+        color.a = 255;
+
+        surf = TTF_RenderUTF8_Blended(g_font, text, color);
+        if (!surf) {
+            return;
+        }
+
+        tex = SDL_CreateTextureFromSurface(g_renderer, surf);
+        w = surf->w;
+        h = surf->h;
+        SDL_FreeSurface(surf);
+
+        if (!tex) {
+            return;
+        }
+
+        /* 找空槽；若已滿則淘汰最久未使用的條目 */
+        {
+            int victim = -1;
+            unsigned int oldest = 0xFFFFFFFFu;
+            for (i = 0; i < TEXT_CACHE_SIZE; i++) {
+                if (!g_text_cache[i].tex) {
+                    victim = i;
+                    break;
+                }
+                if (g_text_cache[i].used < oldest) {
+                    oldest = g_text_cache[i].used;
+                    victim = i;
+                }
+            }
+            if (victim < 0) {
+                victim = 0;
+            }
+            if (g_text_cache[victim].tex) {
+                SDL_DestroyTexture(g_text_cache[victim].tex);
+            }
+            entry = &g_text_cache[victim];
+            SDL_snprintf(entry->text, sizeof(entry->text), "%s", text);
+            entry->size = size;
+            entry->r = r;
+            entry->g = g;
+            entry->b = b;
+            entry->tex = tex;
+            entry->w = w;
+            entry->h = h;
+        }
     }
+
+    entry->used = g_text_clock;
+    w = entry->w;
+    h = entry->h;
 
     if (center) {
         x -= w / 2;
@@ -394,17 +693,26 @@ static void draw_text(const char *text, int x, int y, int size,
     dst.y = y;
     dst.w = w;
     dst.h = h;
-    SDL_RenderCopy(g_renderer, tex, NULL, &dst);
-    SDL_DestroyTexture(tex);
+    SDL_RenderCopy(g_renderer, entry->tex, NULL, &dst);
 }
 
 /* =========================
  * 渲染
  * ========================= */
 
-void render_clear(void)
+void render_clear(int stage)
 {
-    SDL_SetRenderDrawColor(g_renderer, 10, 10, 30, 255); /* 深藍夜空 */
+    /* 每關不同色調（皆為暗色，確保sprite和星空清楚可見） */
+    Uint8 r = 10, g = 10, b = 30;
+    switch (stage) {
+        case 1:  r = 12; g = 26; b = 66; break;  /* 第 1 關：藍天 */
+        case 2:  r = 66; g = 30; b = 16; break;  /* 第 2 關：黃昏 */
+        case 3:  r = 42; g = 12; b = 66; break;  /* 第 3 關：深紫 */
+        case 4:  r = 10; g = 50; b = 46; break;  /* 第 4 關：暗青 */
+        case 5:  r = 58; g = 10; b = 18; break;  /* 第 5 關：暗紅 */
+        default: break;
+    }
+    SDL_SetRenderDrawColor(g_renderer, r, g, b, 255);
     SDL_RenderClear(g_renderer);
 }
 
@@ -413,26 +721,277 @@ void render_present(void)
     SDL_RenderPresent(g_renderer);
 }
 
-void render_player(const Player *player)
+/* --- 畫面震動：把場景先畫到離線圖層，再帶偏移貼回視窗 --- */
+bool render_shake_begin(void)
+{
+    if (!g_offscreen) {
+        return false;               /* 離線圖層建立失敗 → 不震動 */
+    }
+    if (SDL_SetRenderTarget(g_renderer, g_offscreen) != 0) {
+        return false;
+    }
+    return true;
+}
+
+void render_shake_end(int dx, int dy)
+{
+    SDL_Rect dst;
+    if (!g_offscreen) {
+        return;
+    }
+    SDL_SetRenderTarget(g_renderer, NULL);
+    /* 先填黑，避免震動時邊緣出現殘影 */
+    SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);
+    SDL_RenderClear(g_renderer);
+    dst.x = dx;
+    dst.y = dy;
+    dst.w = SCREEN_WIDTH;
+    dst.h = SCREEN_HEIGHT;
+    SDL_RenderCopy(g_renderer, g_offscreen, NULL, &dst);
+}
+
+/* --- 星空背景 --- */
+void render_starfield(const Star stars[], int count)
+{
+    int i;
+    for (i = 0; i < count; i++) {
+        const Star *s = &stars[i];
+        SDL_Rect r;
+        r.x = (int)s->x;
+        r.y = (int)s->y;
+        r.w = s->size;
+        r.h = s->size;
+        SDL_SetRenderDrawColor(g_renderer,
+                               s->brightness, s->brightness,
+                               (Uint8)(s->brightness + 40), 255);
+        SDL_RenderFillRect(g_renderer, &r);
+    }
+}
+
+/* --- 血條 --- */
+void render_hp_bar(float x, float y, float w, float h, int hp, int max_hp)
+{
+    SDL_Rect bg, fg;
+    float ratio;
+    Uint8 r, g, b;
+
+    if (max_hp <= 0) return;
+    ratio = (float)hp / (float)max_hp;
+    if (ratio < 0) ratio = 0;
+    if (ratio > 1) ratio = 1;
+
+    /* 背景（深灰） */
+    bg.x = (int)x;
+    bg.y = (int)y;
+    bg.w = (int)w;
+    bg.h = (int)h;
+    SDL_SetRenderDrawColor(g_renderer, 60, 60, 60, 255);
+    SDL_RenderFillRect(g_renderer, &bg);
+
+    /* 前景（綠→黃→紅，平滑過渡） */
+    fg.x = (int)x;
+    fg.y = (int)y;
+    fg.w = (int)(w * ratio);
+    fg.h = (int)h;
+
+    if (ratio > 0.5f) {
+        /* 綠→黃：ratio 1.0→0.5 */
+        float t = (ratio - 0.5f) * 2.0f;  /* 0.0→1.0 */
+        r = (Uint8)(220 - 140 * t);       /* 220→80 */
+        g = (Uint8)(200 + 20 * t);        /* 200→220 */
+        b = (Uint8)(60 + 20 * t);         /* 60→80 */
+    } else {
+        /* 黃→紅：ratio 0.5→0.0 */
+        float t = ratio * 2.0f;           /* 0.0→1.0 */
+        r = 220;
+        g = (Uint8)(60 + 140 * t);        /* 60→200 */
+        b = 60;
+    }
+    SDL_SetRenderDrawColor(g_renderer, r, g, b, 255);
+    SDL_RenderFillRect(g_renderer, &fg);
+
+    /* 邊框 */
+    SDL_SetRenderDrawColor(g_renderer, 200, 200, 200, 255);
+    SDL_RenderDrawRect(g_renderer, &bg);
+}
+
+void render_player(const Player *player, int hit_timer, int invincible_timer)
 {
     if (!player->alive) {
         return;
     }
-    draw_sprite_or_rect(tex_player, &player->rect, 60, 160, 255);
+
+    /* 無敵或受擊後閃爍：每 4 幀切換可見性 */
+    bool flash_on = true;
+    if (hit_timer > 0 || invincible_timer > 0) {
+        flash_on = ((hit_timer + invincible_timer) / 4) % 2 == 0;
+    }
+
+    if (flash_on) {
+        if (g_tex_player) {
+            draw_sprite_fitted(g_tex_player, player->rect, 255, 255, 255);
+        } else {
+            /* fallback：無圖片時畫簡易戰機 */
+            draw_rect(player->rect.x, player->rect.y,
+                      player->rect.w, player->rect.h, 60, 160, 255);
+            draw_rect(player->rect.x + player->rect.w / 2.0f - 4,
+                      player->rect.y + 4, 8, 8, 200, 230, 255);
+        }
+    }
+
+    /* 血條：顯示在玩家頭頂（不閃爍，always 可見） */
+    render_hp_bar(player->rect.x, player->rect.y - 10,
+                  player->rect.w, 6, player->hp, PLAYER_MAX_HP);
 }
 
 void render_bullets(const Bullet bullets[], int count)
 {
     int i;
+    SDL_Rect r;
+    SDL_Rect core;
+
     for (i = 0; i < count; i++) {
         const Bullet *b = &bullets[i];
         if (!b->active) {
             continue;
         }
+
+        /* convert game Rect to SDL_Rect */
+        core.x = (int)b->rect.x;
+        core.y = (int)b->rect.y;
+        core.w = b->rect.w;
+        core.h = b->rect.h;
+
         if (b->owner == BULLET_OWNER_PLAYER) {
-            draw_sprite_or_rect(tex_bullet_player, &b->rect, 255, 230, 80);
+            /* 玩家子彈：青色能量光束 + 光暈 */
+            SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
+
+            /* 外層光暈（半透明） */
+            r = core;
+            r.x -= 3;
+            r.y -= 2;
+            r.w += 6;
+            r.h += 4;
+            SDL_SetRenderDrawColor(g_renderer, 0, 200, 255, 60);
+            SDL_RenderFillRect(g_renderer, &r);
+
+            /* 中層光暈 */
+            r = core;
+            r.x -= 1;
+            r.y -= 1;
+            r.w += 2;
+            r.h += 2;
+            SDL_SetRenderDrawColor(g_renderer, 100, 230, 255, 120);
+            SDL_RenderFillRect(g_renderer, &r);
+
+            /* 核心（亮青色） */
+            SDL_SetRenderDrawColor(g_renderer, 180, 255, 255, 255);
+            SDL_RenderFillRect(g_renderer, &core);
+
+            /* 白色高光中心 */
+            r = core;
+            r.x += r.w / 4;
+            r.y += r.h / 4;
+            r.w /= 2;
+            r.h /= 2;
+            SDL_SetRenderDrawColor(g_renderer, 255, 255, 255, 255);
+            SDL_RenderFillRect(g_renderer, &r);
+
+            SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
         } else {
-            draw_sprite_or_rect(tex_bullet_enemy, &b->rect, 255, 120, 80);
+            /* 敵方子彈：紅/橘色能量球 + 光暈 */
+            SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
+
+            /* 外層光暈 */
+            r = core;
+            r.x -= 4;
+            r.y -= 4;
+            r.w += 8;
+            r.h += 8;
+            SDL_SetRenderDrawColor(g_renderer, 255, 80, 30, 50);
+            SDL_RenderFillRect(g_renderer, &r);
+
+            /* 中層 */
+            r = core;
+            r.x -= 2;
+            r.y -= 2;
+            r.w += 4;
+            r.h += 4;
+            SDL_SetRenderDrawColor(g_renderer, 255, 120, 50, 100);
+            SDL_RenderFillRect(g_renderer, &r);
+
+            /* 核心（紅橘色） */
+            SDL_SetRenderDrawColor(g_renderer, 255, 160, 60, 255);
+            SDL_RenderFillRect(g_renderer, &core);
+
+            /* 黃色高光中心 */
+            r = core;
+            r.x += r.w / 3;
+            r.y += r.h / 3;
+            r.w /= 3;
+            r.h /= 3;
+            SDL_SetRenderDrawColor(g_renderer, 255, 255, 100, 255);
+            SDL_RenderFillRect(g_renderer, &r);
+
+            SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+        }
+    }
+}
+
+void render_lasers(const Laser lasers[], int count)
+{
+    int i;
+    static int laser_frame = 0;   /* 警告線閃爍用計數 */
+    SDL_Rect r;
+
+    laser_frame++;
+
+    for (i = 0; i < count; i++) {
+        const Laser *l = &lasers[i];
+        int lx, lw;
+        if (!l->active) {
+            continue;
+        }
+        lx = (int)l->x - l->width / 2;
+        lw = l->width;
+
+        if (l->state == 0) {
+            /* 警告階段：細閃爍預覽線（每 6 幀閃一次） */
+            if ((laser_frame / 6) % 2 == 0) {
+                SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
+                r.x = (int)l->x - 1;
+                r.y = (int)l->y_top;
+                r.w = 2;
+                r.h = SCREEN_HEIGHT - (int)l->y_top;
+                SDL_SetRenderDrawColor(g_renderer, l->r, l->g, l->b, 140);
+                SDL_RenderFillRect(g_renderer, &r);
+                SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+            }
+        } else {
+            /* 發射階段：外暈 + 主光束 + 白熱核心（疊加混合發光） */
+            SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_ADD);
+
+            /* 外層光暈（2.2 倍寬、半透明） */
+            r.x = lx - lw;
+            r.y = (int)l->y_top;
+            r.w = lw * 3;
+            r.h = SCREEN_HEIGHT - (int)l->y_top;
+            SDL_SetRenderDrawColor(g_renderer, l->r / 3, l->g / 3, l->b / 3, 70);
+            SDL_RenderFillRect(g_renderer, &r);
+
+            /* 主光束 */
+            r.x = lx;
+            r.w = lw;
+            SDL_SetRenderDrawColor(g_renderer, l->r, l->g, l->b, 220);
+            SDL_RenderFillRect(g_renderer, &r);
+
+            /* 白熱核心（1/3 寬） */
+            r.x = lx + lw / 3;
+            r.w = lw / 3;
+            SDL_SetRenderDrawColor(g_renderer, 255, 255, 255, 255);
+            SDL_RenderFillRect(g_renderer, &r);
+
+            SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
         }
     }
 }
@@ -446,11 +1005,261 @@ void render_enemies(const Enemy enemies[], int count)
             continue;
         }
         if (e->type == ENEMY_TYPE_FAST) {
-            draw_sprite_or_rect(tex_enemy_fast, &e->rect, 255, 90, 90);
+            draw_sprite_fitted(g_tex_enemy_fast, e->rect, 255, 90, 90);
+        } else if (e->type == ENEMY_TYPE_TANK) {
+            draw_sprite_fitted(g_tex_enemy_tank, e->rect, 150, 60, 200);
         } else {
-            draw_sprite_or_rect(tex_enemy_basic, &e->rect, 200, 60, 60);
+            draw_sprite_fitted(g_tex_enemy_basic, e->rect, 200, 60, 60);
+        }
+        /* 血條：顯示在敵機上方（always 顯示） */
+        render_hp_bar(e->rect.x, e->rect.y - 8, e->rect.w, 5,
+                      e->hp, e->max_hp);
+    }
+}
+
+/* --- 道具渲染 --- */
+/* ---------- 道具寶珠繪製 helper ---------- */
+/* 填實圓：圓心 (cx,cy)、半徑 radius、alpha 透明度 */
+static void draw_filled_circle(int cx, int cy, int radius, int alpha,
+                               Uint8 r, Uint8 g, Uint8 b)
+{
+    int dy, dx;
+    if (radius < 0) return;
+    SDL_SetRenderDrawColor(g_renderer, r, g, b, (Uint8)alpha);
+    for (dy = -radius; dy <= radius; dy++) {
+        dx = (int)sqrtf((float)(radius * radius - dy * dy));
+        SDL_RenderDrawLine(g_renderer, cx - dx, cy + dy, cx + dx, cy + dy);
+    }
+}
+
+/* 圓環（邊框）：半徑 radius、粗 thickness */
+static void draw_circle_ring(int cx, int cy, int radius, int thickness,
+                             Uint8 r, Uint8 g, Uint8 b)
+{
+    int t;
+    SDL_SetRenderDrawColor(g_renderer, r, g, b, 255);
+    for (t = 0; t < thickness; t++) {
+        int dy, dx;
+        int rad = radius - t;
+        if (rad < 0) break;
+        for (dy = -rad; dy <= rad; dy++) {
+            dx = (int)sqrtf((float)(rad * rad - dy * dy));
+            SDL_RenderDrawLine(g_renderer, cx - dx, cy + dy, cx + dx, cy + dy);
         }
     }
+}
+
+/* 粗線：沿 (x0,y0)->(x1,y1) 點綴 t×t 方塊，形成有粗細的線 */
+static void draw_thick_line(int x0, int y0, int x1, int y1, int t,
+                            Uint8 r, Uint8 g, Uint8 b)
+{
+    int dx = x1 - x0, dy = y1 - y0;
+    int steps = (abs(dx) > abs(dy)) ? abs(dx) : abs(dy);
+    int i;
+    SDL_Rect dot;
+    SDL_SetRenderDrawColor(g_renderer, r, g, b, 255);
+    if (steps <= 0) {
+        dot.x = x0 - t / 2; dot.y = y0 - t / 2; dot.w = t; dot.h = t;
+        SDL_RenderFillRect(g_renderer, &dot);
+        return;
+    }
+    for (i = 0; i <= steps; i++) {
+        int x = x0 + dx * i / steps;
+        int y = y0 + dy * i / steps;
+        dot.x = x - t / 2;
+        dot.y = y - t / 2;
+        dot.w = t;
+        dot.h = t;
+        SDL_RenderFillRect(g_renderer, &dot);
+    }
+}
+
+void render_powerups(const PowerUp powerups[], int count)
+{
+    int i;
+    for (i = 0; i < count; i++) {
+        const PowerUp *p = &powerups[i];
+        int cx, cy, rad;
+        Uint8 br, bg, bb;   /* 寶珠主色 */
+        Uint8 rr, rg, rb;   /* 邊框亮色 */
+        if (!p->active) {
+            continue;
+        }
+        cx  = (int)(p->rect.x + p->rect.w / 2.0f);
+        cy  = (int)(p->rect.y + p->rect.h / 2.0f);
+        rad = (p->rect.w < p->rect.h ? p->rect.w : p->rect.h) / 2;
+        if (rad > 15) rad = 15;
+
+        /* 依類型決定寶珠配色（主色 + 亮邊） */
+        switch (p->type) {
+            case POWERUP_FIRE:       br=255; bg=140; bb=40;  rr=255; rg=210; rb=90;  break; /* 橘：火力 */
+            case POWERUP_BOMB:       br=225; bg=50;  bb=50;  rr=255; rg=130; rb=130; break; /* 紅：炸彈 */
+            case POWERUP_INVINCIBLE: br=55;  bg=150; bb=255; rr=150; rg=215; rb=255; break; /* 藍：無敵 */
+            case POWERUP_HEAL:       br=45;  bg=195; bb=90;  rr=140; rg=240; rb=170; break; /* 綠：回血 */
+            default:                 br=255; bg=255; bb=255; rr=255; rg=255; rb=255; break;
+        }
+
+        /* 1. 寶珠主體（填實圓） */
+        draw_filled_circle(cx, cy, rad, 255, br, bg, bb);
+        /* 2. 外圈亮色邊框 */
+        draw_circle_ring(cx, cy, rad, 2, rr, rg, rb);
+        /* 3. 左上方高光（半透明白，做出立體感） */
+        SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
+        draw_filled_circle(cx - rad / 3, cy - rad / 3, rad / 3, 110, 255, 255, 255);
+        SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+
+        /* 4. 中央符號（依類型） */
+        switch (p->type) {
+            case POWERUP_HEAL: {
+                /* 白色十字（回血） */
+                SDL_Rect v = { cx - 2, cy - 7, 4, 14 };
+                SDL_Rect h = { cx - 7, cy - 2, 14, 4 };
+                SDL_SetRenderDrawColor(g_renderer, 255, 255, 255, 255);
+                SDL_RenderFillRect(g_renderer, &v);
+                SDL_RenderFillRect(g_renderer, &h);
+                break;
+            }
+            case POWERUP_BOMB: {
+                /* 炸彈：深色彈體 + 引信 + 黃色火花 */
+                draw_filled_circle(cx, cy + 1, 6, 255, 35, 35, 42);   /* 彈體 */
+                draw_filled_circle(cx - 2, cy, 2, 255, 95, 95, 105);  /* 彈體高光 */
+                draw_thick_line(cx + 2, cy - 4, cx + 5, cy - 8, 2, 200, 200, 200); /* 引信 */
+                draw_filled_circle(cx + 5, cy - 8, 2, 255, 255, 220, 0);           /* 火花 */
+                break;
+            }
+            case POWERUP_INVINCIBLE: {
+                /* 白色盾牌（無敵）：逐列掃描，上寬下尖 */
+                static const int shield_hw[16] = {
+                    4, 6, 6, 6, 6, 6, 6, 6,   /* dy = -8 .. -1 */
+                    5, 4, 3, 2, 1, 0, 0, 0    /* dy =  0 ..  7 */
+                };
+                int dy;
+                SDL_SetRenderDrawColor(g_renderer, 255, 255, 255, 255);
+                for (dy = -8; dy <= 7; dy++) {
+                    int hw = shield_hw[dy + 8];
+                    if (hw > 0) {
+                        SDL_RenderDrawLine(g_renderer, cx - hw, cy + dy, cx + hw, cy + dy);
+                    }
+                }
+                break;
+            }
+            case POWERUP_FIRE: {
+                /* 黃色閃電（火力提升／加彈道）：粗線折線 */
+                int t = 4;
+                draw_thick_line(cx + 3, cy - 8, cx - 3, cy - 1, t, 255, 235, 80);
+                draw_thick_line(cx - 3, cy - 1, cx + 2, cy - 1, t, 255, 235, 80);
+                draw_thick_line(cx + 2, cy - 1, cx - 2, cy + 8, t, 255, 235, 80);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}
+
+/* --- Boss 渲染（依關卡使用對應圖片） --- */
+void render_boss(const Boss *boss, int stage, BossMode mode)
+{
+    SDL_Texture *tex = NULL;
+    SDL_Rect bg, fg;
+    float ratio;
+    int fw;
+
+    if (!boss->active) {
+        return;
+    }
+
+    if (stage >= 1 && stage <= TOTAL_STAGES) {
+        tex = g_tex_boss[stage - 1];
+    }
+
+    /* Boss 模式光效：每個模式的 Boss 都有對應顏色的亮光
+     * 憤怒 = 紅色亮光、激怒 = 黃色亮光、神怒 = 白色亮光 */
+    {
+        int aura_r = 0, aura_g = 0, aura_b = 0;        /* 光暈顏色 */
+        int tint_r = 255, tint_g = 255, tint_b = 255; /* 圖案染色 */
+        int white_glow = 0;                           /* 加亮白光（神怒） */
+
+        switch (mode) {
+            case BOSS_MODE_ANGRY:
+                /* 憤怒模式：紅色亮光 */
+                aura_r = 255; aura_g = 40; aura_b = 40;
+                tint_r = 255; tint_g = 160; tint_b = 160;
+                break;
+            case BOSS_MODE_ENRAGED:
+                /* 激怒模式：黃色亮光 */
+                aura_r = 255; aura_g = 220; aura_b = 60;
+                tint_r = 255; tint_g = 245; tint_b = 150;
+                break;
+            case BOSS_MODE_GOD_ANGER:
+                /* 神怒模式：白色亮光（加亮混合） */
+                aura_r = 255; aura_g = 255; aura_b = 255;
+                white_glow = 1;
+                break;
+            case BOSS_MODE_NORMAL:
+            default:
+                /* 普通模式：無光效 */
+                break;
+        }
+
+        /* 1. 放射光暈：Boss 周圍多層半透明圓形（畫在圖案後方形成光環） */
+        if (aura_r > 0) {
+            int cx = (int)(boss->rect.x + boss->rect.w / 2.0f);
+            int cy = (int)(boss->rect.y + boss->rect.h / 2.0f);
+            int max_rad = (boss->rect.w > boss->rect.h ? boss->rect.w : boss->rect.h) / 2 + 18;
+            int i;
+            SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
+            for (i = 5; i >= 0; i--) {
+                int rad = max_rad - i * (max_rad / 7);
+                int alpha = 10 + (5 - i) * 9;   /* 外圈淡、內圈亮 */
+                if (rad < 1) rad = 1;
+                draw_filled_circle(cx, cy, rad, alpha, aura_r, aura_g, aura_b);
+            }
+            SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+        }
+
+        /* 2. 圖案本體：套用模式染色（保留原始圖案細節） */
+        if (tex) {
+            SDL_SetTextureColorMod(tex, (Uint8)tint_r, (Uint8)tint_g, (Uint8)tint_b);
+        }
+        draw_sprite_fitted(tex, boss->rect, 160, 30, 30);
+        if (tex) {
+            SDL_SetTextureColorMod(tex, 255, 255, 255);  /* 還原顏色，避免影響其他繪製 */
+        }
+
+        /* 3. 神怒模式：再用加亮混合（ADD）畫一次，讓全身發出白光 */
+        if (white_glow && tex) {
+            SDL_Rect dst;
+            fit_sprite_dst(tex, boss->rect, &dst);
+            SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_ADD);
+            SDL_RenderCopy(g_renderer, tex, NULL, &dst);
+            SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+        }
+    }
+
+    /* Boss 血條：畫在視窗最頂端（街機風格）
+     * 深紅底色 + 亮紅前景，寬度 = hp / max_hp */
+    bg.x = 0;
+    bg.y = 0;
+    bg.w = SCREEN_WIDTH;
+    bg.h = 12;
+    SDL_SetRenderDrawColor(g_renderer, 70, 0, 0, 255);   /* 深紅底 */
+    SDL_RenderFillRect(g_renderer, &bg);
+
+    ratio = (float)boss->hp / (float)boss->max_hp;
+    if (ratio < 0) ratio = 0;
+    if (ratio > 1) ratio = 1;
+    fw = (int)(SCREEN_WIDTH * ratio);
+    fg.x = 0;
+    fg.y = 0;
+    fg.w = fw;
+    fg.h = 12;
+    SDL_SetRenderDrawColor(g_renderer, 255, 40, 40, 255); /* 亮紅前景 */
+    SDL_RenderFillRect(g_renderer, &fg);
+
+    /* 白色邊框 */
+    SDL_SetRenderDrawColor(g_renderer, 255, 255, 255, 255);
+    SDL_RenderDrawRect(g_renderer, &bg);
 }
 
 void render_explosions(const Explosion explosions[], int count)
@@ -458,17 +1267,10 @@ void render_explosions(const Explosion explosions[], int count)
     int i;
     for (i = 0; i < count; i++) {
         const Explosion *ex = &explosions[i];
-        Rect rect;
-        int grow;
         if (!ex->active) {
             continue;
         }
-        grow = ex->frame * 4;
-        rect.x = ex->rect.x - grow;
-        rect.y = ex->rect.y - grow;
-        rect.w = ex->rect.w + grow * 2;
-        rect.h = ex->rect.h + grow * 2;
-        draw_sprite_or_rect(tex_explosion, &rect, 255, 160, 40);
+        draw_explosion_frame(g_tex_explosion, ex->rect, ex->frame);
     }
 }
 
@@ -477,10 +1279,77 @@ void render_hud(const Game *game)
     char buf[64];
 
     SDL_snprintf(buf, sizeof(buf), "SCORE %d", game->player.score);
-    draw_text(buf, 10, 10, 20, 255, 255, 255, false);
+    draw_text(buf, 10, 22, 20, 255, 255, 255, false);
 
-    SDL_snprintf(buf, sizeof(buf), "HP %d", game->player.hp);
-    draw_text(buf, SCREEN_WIDTH - 90, 10, 20, 120, 255, 120, false);
+    SDL_snprintf(buf, sizeof(buf), "HI %d", game->high_score);
+    draw_text(buf, 10, 46, 16, 200, 200, 100, false);
+
+    /* 火力等級 */
+    SDL_snprintf(buf, sizeof(buf), "FIRE Lv%d", game->fire_level);
+    draw_text(buf, SCREEN_WIDTH - 120, 46, 14, 255, 180, 80, false);
+
+    /* 關卡編號（畫面上方中央） */
+    SDL_snprintf(buf, sizeof(buf), "STAGE %d / %d", game->stage, TOTAL_STAGES);
+    draw_text(buf, SCREEN_WIDTH / 2, 22, 18, 120, 220, 255, true);
+
+    /* 無敵計時 */
+    if (game->invincible_timer > 0) {
+        SDL_snprintf(buf, sizeof(buf), "INVINCIBLE %d",
+                     game->invincible_timer / 60 + 1);
+        draw_text(buf, SCREEN_WIDTH / 2, 70, 16, 80, 200, 255, true);
+    }
+
+    /* 黃色警告圖示：Boss 出現前 10 秒顯示，提醒玩家準備
+     * （最後 1.5 秒由紅色 WARNING 接管；過場動畫期間不顯示） */
+    if (game->state != GAME_STATE_STAGE_CLEAR &&
+        game->boss_spawn_timer >= BOSS_SPAWN_INTERVAL - BOSS_PREPARE_WARNING_TIME &&
+        !game->boss.active && game->boss_warning_timer <= 0) {
+        int cx = SCREEN_WIDTH / 2;
+        int ty = 56;
+
+        /* 閃爍的黃色警告三角形 + 驚嘆號 */
+        if ((game->frame_count / 20) % 2 == 0) {
+            SDL_SetRenderDrawColor(g_renderer, 255, 210, 0, 255);
+            SDL_RenderDrawLine(g_renderer, cx, ty, cx - 22, ty + 36);
+            SDL_RenderDrawLine(g_renderer, cx, ty, cx + 22, ty + 36);
+            SDL_RenderDrawLine(g_renderer, cx - 22, ty + 36, cx + 22, ty + 36);
+            draw_text("!", cx, ty + 8, 24, 255, 210, 0, true);
+        }
+        draw_text("BOSS INCOMING", cx, ty + 42, 16, 255, 210, 0, true);
+    }
+
+    /* Boss 警告：畫面最上方閃爍大字 + 深紅邊框 + 滿屏紅光（強化危機感） */
+    if (game->boss_warning_timer > 0) {
+        if ((game->boss_warning_timer / 15) % 2 == 0) {
+            /* 深紅大字（帶陰影，更有壓迫感） */
+            draw_text("WARNING!", SCREEN_WIDTH / 2 + 2, 92, 36, 100, 0, 0, true);
+            draw_text("WARNING!", SCREEN_WIDTH / 2, 90, 36, 255, 0, 0, true);
+            draw_text("BOSS APPROACHING", SCREEN_WIDTH / 2, 130, 20, 255, 80, 80, true);
+
+            /* 深紅警示邊框（加粗：6 層 + 亮紅外框） */
+            {
+                SDL_Rect border = { 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT };
+                SDL_SetRenderDrawColor(g_renderer, 180, 0, 0, 255);
+                for (int t = 0; t < 6; t++) {
+                    SDL_Rect r = border;
+                    r.x += t; r.y += t;
+                    r.w -= 2 * t; r.h -= 2 * t;
+                    SDL_RenderDrawRect(g_renderer, &r);
+                }
+                SDL_SetRenderDrawColor(g_renderer, 255, 0, 0, 255);
+                SDL_RenderDrawRect(g_renderer, &border);
+            }
+
+            /* 滿屏深紅閃光（危機感） */
+            {
+                SDL_Rect full = { 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT };
+                SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
+                SDL_SetRenderDrawColor(g_renderer, 130, 0, 0, 55);
+                SDL_RenderFillRect(g_renderer, &full);
+                SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+            }
+        }
+    }
 
     if (game->state == GAME_STATE_PAUSED) {
         draw_text("PAUSED", SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2, 32,
@@ -490,19 +1359,196 @@ void render_hud(const Game *game)
 
 void render_menu(const Game *game)
 {
-    (void)game;
-    draw_text("THUNDER FIGHTER", SCREEN_WIDTH / 2, 160, 36, 120, 200, 255, true);
-    draw_text("ARROWS / WASD  MOVE", SCREEN_WIDTH / 2, 300, 20, 200, 200, 200, true);
-    draw_text("SPACE  FIRE", SCREEN_WIDTH / 2, 330, 20, 200, 200, 200, true);
-    draw_text("P  PAUSE   ESC  QUIT", SCREEN_WIDTH / 2, 360, 20, 200, 200, 200, true);
-    draw_text("PRESS ENTER TO START", SCREEN_WIDTH / 2, 430, 24, 255, 230, 80, true);
+    char buf[128];
+    const char *mode_names[] = {"NORMAL", "ANGRY", "ENRAGED", "GOD ANGER"};
+    const char *mode_desc[] = {
+        "ATK 25, normal stats",
+        "ATK 40, SPD x1.1, HP x2, SIZE x1.2, RED glow",
+        "ATK 55, SPD x1.2, HP x3, SIZE x1.5, YELLOW glow",
+        "ATK 70, SPD x1.3, HP x5, SIZE x2, WHITE glow"
+    };
+    int i, y;
+    /* 用時間當動畫時鐘：選單狀態 frame_count 不會累加，SDL_GetTicks 任何狀態都前進 */
+    unsigned int f = (unsigned int)(SDL_GetTicks() / 16);
+
+    /* ===== 1. 深空漸層背景（上深藍 → 下近黑） ===== */
+    for (y = 0; y < SCREEN_HEIGHT; y += 8) {
+        float t = (float)y / (float)SCREEN_HEIGHT;
+        SDL_Rect band = { 0, y, SCREEN_WIDTH, 8 };
+        SDL_SetRenderDrawColor(g_renderer,
+            (Uint8)(12 - 10 * t),
+            (Uint8)(16 - 14 * t),
+            (Uint8)(48 - 40 * t), 255);
+        SDL_RenderFillRect(g_renderer, &band);
+    }
+
+    /* ===== 2. 三層滾動星空（遠/中/近不同速度與亮度，營造飛行感） ===== */
+    for (i = 0; i < 96; i++) {
+        int layer = i % 3;                 /* 0=遠 1=中 2=近 */
+        int speed = 1 + layer;             /* 遠星慢、近星快 */
+        int size  = 1 + layer;
+        int sx = (i * 97 + layer * 31) % SCREEN_WIDTH;
+        int sy = ((i * 57 + layer * 13) + (int)f * speed) % SCREEN_HEIGHT;
+        int bright = 80 + layer * 55 + (int)((i * 13 + f / 9) % 40);  /* 閃爍 */
+        SDL_Rect star = { sx, sy, size, size };
+        SDL_SetRenderDrawColor(g_renderer,
+            (Uint8)bright, (Uint8)bright,
+            (Uint8)(bright + 25 > 255 ? 255 : bright + 25), 255);
+        SDL_RenderFillRect(g_renderer, &star);
+    }
+
+    /* ===== 3. 兩架敵機在背景緩慢下墜（戰爭氛圍） ===== */
+    if (g_tex_enemy_basic) {
+        Rect e1 = { 52.0f,  (float)(((int)f * 2) % (SCREEN_HEIGHT + 60)) - 30.0f, 26, 26 };
+        Rect e2 = { 402.0f, (float)((((int)f + 130) * 2) % (SCREEN_HEIGHT + 60)) - 30.0f, 26, 26 };
+        draw_sprite_fitted(g_tex_enemy_basic, e1, 130, 70, 70);
+        draw_sprite_fitted(g_tex_enemy_basic, e2, 130, 70, 70);
+    }
+
+    /* ===== 4. 標題：陰影 + 主體 + 副標題 ===== */
+    draw_text("THUNDER FIGHTER", SCREEN_WIDTH / 2 + 2, 42, 40, 15, 35, 85, true);
+    draw_text("THUNDER FIGHTER", SCREEN_WIDTH / 2, 40, 40, 130, 215, 255, true);
+    draw_text("- SPACE BATTLE -", SCREEN_WIDTH / 2, 92, 16, 255, 205, 90, true);
+    /* 副標題兩側裝飾線 */
+    draw_rect(70, 100, 90, 2, 90, 120, 180);
+    draw_rect(320, 100, 90, 2, 90, 120, 180);
+
+    /* ===== 5. 玩家戰機：浮動動畫 + 引擎火焰 ===== */
+    {
+        float ship_y = 118.0f + sinf(f * 0.05f) * 6.0f;
+        Rect ship = { SCREEN_WIDTH / 2 - 32.0f, ship_y, 64, 64 };
+
+        /* 引擎火焰（閃爍，畫在戰機下方、由戰機圖遮住頂端） */
+        int fl = 10 + (int)(f % 7);
+        draw_rect(SCREEN_WIDTH / 2 - 5, ship_y + 60, 10, fl, 255, 150, 40);
+        draw_rect(SCREEN_WIDTH / 2 - 3, ship_y + 60, 6, fl - 4, 255, 230, 130);
+        draw_rect(SCREEN_WIDTH / 2 - 1, ship_y + 60, 2, fl - 8, 255, 255, 220);
+
+        if (g_tex_player) {
+            draw_sprite_fitted(g_tex_player, ship, 255, 255, 255);
+        }
+    }
+
+    /* ===== 6. BOSS 模式選擇：卡片式 ===== */
+    draw_text("--- BOSS MODE ---", SCREEN_WIDTH / 2, 212, 16, 140, 160, 200, true);
+
+    for (i = 0; i < BOSS_MODE_COUNT; i++) {
+        int card_y = 240 + i * 62;
+        bool selected = (game->boss_mode == i);
+        SDL_Rect card = { 50, card_y, 380, 54 };
+
+        /* 卡片底色與邊框 */
+        if (selected) {
+            SDL_SetRenderDrawColor(g_renderer, 46, 38, 12, 255);
+            SDL_RenderFillRect(g_renderer, &card);
+            SDL_SetRenderDrawColor(g_renderer, 255, 210, 80, 255);
+            SDL_RenderDrawRect(g_renderer, &card);
+            /* 外圈光暈 */
+            SDL_Rect glow = { card.x - 3, card.y - 3, card.w + 6, card.h + 6 };
+            SDL_SetRenderDrawColor(g_renderer, 150, 110, 30, 255);
+            SDL_RenderDrawRect(g_renderer, &glow);
+        } else {
+            SDL_SetRenderDrawColor(g_renderer, 14, 17, 34, 255);
+            SDL_RenderFillRect(g_renderer, &card);
+            SDL_SetRenderDrawColor(g_renderer, 70, 82, 115, 255);
+            SDL_RenderDrawRect(g_renderer, &card);
+        }
+
+        /* 選取箭頭 */
+        if (selected) {
+            draw_text(">", 72, card_y + 14, 22, 255, 230, 80, false);
+        }
+
+        /* 模式名稱 + 說明 */
+        SDL_Color name_col = selected ? (SDL_Color){255, 230, 80, 255}
+                                      : (SDL_Color){185, 195, 220, 255};
+        draw_text(mode_names[i], SCREEN_WIDTH / 2 + 10, card_y + 8, 20,
+                  name_col.r, name_col.g, name_col.b, true);
+        draw_text(mode_desc[i], SCREEN_WIDTH / 2 + 10, card_y + 33, 13,
+                  selected ? 220 : 120,
+                  selected ? 200 : 128,
+                  selected ? 140 : 150, true);
+    }
+
+    /* ===== 7. 底部：操作說明、高分、開始提示 ===== */
+    draw_text("[UP/DOWN] SELECT MODE", SCREEN_WIDTH / 2, 500, 14, 150, 160, 190, true);
+    draw_text("[ENTER] START GAME", SCREEN_WIDTH / 2, 522, 16, 200, 210, 240, true);
+
+    SDL_snprintf(buf, sizeof(buf), "HIGH SCORE: %d", game->high_score);
+    draw_text(buf, SCREEN_WIDTH / 2, 548, 18, 255, 200, 80, true);
+
+    /* 閃爍的開始提示 */
+    if ((f / 30) % 2 == 0) {
+        draw_text("PRESS ENTER TO START", SCREEN_WIDTH / 2, 584, 24, 255, 230, 80, true);
+    } else {
+        draw_text("PRESS ENTER TO START", SCREEN_WIDTH / 2, 584, 24, 120, 100, 40, true);
+    }
 }
 
 void render_game_over(const Game *game)
 {
     char buf[64];
-    draw_text("GAME OVER", SCREEN_WIDTH / 2, 220, 40, 255, 90, 90, true);
+    draw_text("GAME OVER", SCREEN_WIDTH / 2, 180, 40, 255, 90, 90, true);
+    SDL_snprintf(buf, sizeof(buf), "FINAL SCORE %d", game->player.score);
+    draw_text(buf, SCREEN_WIDTH / 2, 260, 24, 255, 255, 255, true);
+
+    /* 高分顯示 */
+    SDL_snprintf(buf, sizeof(buf), "HIGH SCORE %d", game->high_score);
+    draw_text(buf, SCREEN_WIDTH / 2, 300, 20, 255, 200, 80, true);
+
+    if (game->player.score >= game->high_score && game->player.score > 0) {
+        draw_text("NEW RECORD!", SCREEN_WIDTH / 2, 340, 22, 255, 230, 80, true);
+    }
+
+    draw_text("PRESS ENTER FOR MENU", SCREEN_WIDTH / 2, 420, 22, 255, 230, 80, true);
+}
+
+/* --- 過場動畫：Boss 擊殺後、進入下一關前 --- */
+void render_stage_clear(const Game *game)
+{
+    char buf[64];
+    SDL_Rect mask;
+
+    /* 極淡的黑色遮罩：讓擊殺爆炸特效清楚可見（不再是全黑等待畫面） */
+    mask.x = 0;
+    mask.y = 0;
+    mask.w = SCREEN_WIDTH;
+    mask.h = SCREEN_HEIGHT;
+    SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 50);
+    SDL_RenderFillRect(g_renderer, &mask);
+    SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+
+    SDL_snprintf(buf, sizeof(buf), "STAGE %d CLEAR!", game->stage);
+    draw_text(buf, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 50, 36, 255, 230, 80, true);
+
+    draw_text("NEXT STAGE...", SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 + 10, 22, 160, 220, 255, true);
+
+    /* 倒數計時（剩餘秒數） */
+    SDL_snprintf(buf, sizeof(buf), "%d", game->stage_clear_timer / 60 + 1);
+    draw_text(buf, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 + 50, 28, 255, 255, 255, true);
+}
+
+/* --- 破關畫面（第 5 關 Boss 擊殺） --- */
+void render_victory(const Game *game)
+{
+    char buf[64];
+
+    /* 最後 Boss 的爆炸動畫（文字下方播放） */
+    render_explosions(game->explosions, MAX_EXPLOSIONS);
+
+    draw_text("YOU WIN!", SCREEN_WIDTH / 2, 160, 44, 255, 230, 80, true);
+    draw_text("ALL 5 STAGES CLEAR", SCREEN_WIDTH / 2, 230, 24, 160, 220, 255, true);
+
     SDL_snprintf(buf, sizeof(buf), "FINAL SCORE %d", game->player.score);
     draw_text(buf, SCREEN_WIDTH / 2, 300, 24, 255, 255, 255, true);
-    draw_text("PRESS ENTER TO RESTART", SCREEN_WIDTH / 2, 380, 22, 255, 230, 80, true);
+
+    SDL_snprintf(buf, sizeof(buf), "HIGH SCORE %d", game->high_score);
+    draw_text(buf, SCREEN_WIDTH / 2, 340, 20, 255, 200, 80, true);
+
+    if (game->player.score >= game->high_score && game->player.score > 0) {
+        draw_text("NEW RECORD!", SCREEN_WIDTH / 2, 380, 22, 255, 230, 80, true);
+    }
+
+    draw_text("PRESS ENTER TO CONTINUE", SCREEN_WIDTH / 2, 460, 22, 255, 230, 80, true);
 }
