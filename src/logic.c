@@ -90,6 +90,7 @@ void game_reset(Game *game)
     /* 關卡系統：從第 1 關開始 */
     game->stage = 1;
     game->stage_clear_timer = 0;
+    game->victory_sfx_timer = 0;
     game->game_over_timer = 0;
     game->boss_fx_wave = 0;
     game->boss_fx_timer = 0;
@@ -168,6 +169,7 @@ void game_handle_input(Game *game)
             if (enter_pressed) {
                 game_reset(game);
                 game->state = GAME_STATE_PLAYING;
+                audio_set_bgm_style(BGM_STYLE_GAME);
                 audio_play_bgm();
             }
             break;
@@ -176,6 +178,8 @@ void game_handle_input(Game *game)
             /* 死亡後按 ENTER 直接回主選單（不按也會在倒數後自動回去） */
             if (enter_pressed) {
                 game->state = GAME_STATE_MENU;
+                audio_set_bgm_style(BGM_STYLE_MENU);
+                audio_play_bgm();
             }
             break;
 
@@ -183,6 +187,8 @@ void game_handle_input(Game *game)
             if (enter_pressed) {
                 game_reset(game);
                 game->state = GAME_STATE_MENU;
+                audio_set_bgm_style(BGM_STYLE_MENU);
+                audio_play_bgm();
             }
             break;
 
@@ -296,6 +302,7 @@ void game_check_collisions(Game *game)
                         /* 第 5 關 Boss 擊殺 → 破關！儲存高分 */
                         game->state = GAME_STATE_VICTORY;
                         audio_stop_bgm();
+                        game->victory_sfx_timer = 60;  /* 等爆炸音效播完再放 fanfare */
                         if (game->player.score > game->high_score) {
                             game->high_score = game->player.score;
                         }
@@ -390,6 +397,8 @@ void game_check_collisions(Game *game)
     if (!game->player.alive && game->state == GAME_STATE_PLAYING) {
         game->state = GAME_STATE_GAME_OVER;
         game->game_over_timer = 150;   /* 2.5 秒後自動回主選單 */
+        audio_stop_bgm();              /* 音樂急停：死亡瞬間音樂消失 */
+        audio_play_death();            /* 播放玩家死亡音效 */
         highscore_save(game->player.score);
     }
 }

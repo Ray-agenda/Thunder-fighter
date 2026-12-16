@@ -575,8 +575,7 @@ void powerup_spawn(Game *game, float x, float y)
             int remaining = 100 - fire_prob - heal_prob;
             if (remaining < 0) remaining = 0;
             int bomb_prob = remaining / 2;
-            int invincible_prob = remaining - bomb_prob;
-            
+
             int r = rand() % 100;
             if (r < fire_prob) {
                 p->type = POWERUP_FIRE;

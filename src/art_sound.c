@@ -63,38 +63,83 @@ static SDL_Texture *g_tex_boss[TOTAL_STAGES] = { NULL };  /* 5 關 Boss 圖 */
 #define AUDIO_RATE    22050
 #define AUDIO_SAMPLES 1024
 
-static int  g_audio_ready = 0;
-static int  g_audio_channels = 1;   /* SDL 實際開啟的聲道數（1=mono, 2=stereo） */
-static float g_phase = 0.0f;
+typedef enum {
+    SFX_SHOOT = 0,
+    SFX_EXPLOSION,
+    SFX_BOOM,       /* Boss 爆炸：低頻轟鳴掃描 + 雜訊碎片 */
+    SFX_POWERUP,    /* 道具拾取：上升 chirp */
+    SFX_STAGE_CLEAR,/* 關卡通過：上升琶音小號fanfare */
+    SFX_DEATH       /* 玩家死亡：方波下滑 + 雜訊 */
+} SfxKind;
 
-/* 一次性音效狀態（射擊/爆炸） */
-static float  g_tone_freq = 0.0f;
-static float  g_tone_gain = 0.0f;
-static Uint32 g_tone_samples_left = 0;
+static int     g_audio_ready = 0;
+static float   g_phase = 0.0f;       /* 旋律相位累積器 */
+static float   g_phase_bass = 0.0f;  /* 低音相位累積器 */
+static Uint32  g_noise_state = 0x12345678u;
 
-/* 第二音效通道（Boss 爆炸轟鳴：頻率由高掃到低，模擬爆炸墜落感） */
-static float  g_tone2_phase = 0.0f;
-static float  g_tone2_freq = 0.0f;
-static float  g_tone2_freq_end = 0.0f;  /* 頻率掃描終點（與 freq 之間做線性掃描） */
-static float  g_tone2_gain = 0.0f;
-static Uint32 g_tone2_samples_left = 0;
-static Uint32 g_tone2_total = 0;   /* 用於衰減計算 */
+/* 音效狀態：audio thread 與 main thread 共用 */
+static SfxKind g_sfx_kind = SFX_SHOOT;
+static float   g_sfx_freq = 0.0f;
+static float   g_sfx_gain = 0.0f;
+static Uint32  g_sfx_total = 0;
+static Uint32  g_sfx_left = 0;
 
-/* 第三音效通道（雜訊碎裂聲：白雜訊 × 衰減，給爆炸「劈啪」的碎片感） */
-static Uint32 g_noise_samples_left = 0;
-static Uint32 g_noise_total = 0;
-static Uint32 g_noise_seed = 88886666u;
+/* =========================================================
+ * BGM：雙聲部合成（旋律 + 低音），兩種風格：
+ * 選單 Am-F-C-G / 遊戲中 C-G-Am-F，正弦波音色
+ * ========================================================= */
+
+/* 選單 BGM：和弦進行 Am-F-C-G / i-VI-III-VII */
+static const float g_menu_melody[] = {
+    261.63f, 329.63f, 440.00f, 329.63f,  /* Am: C4 E4 A4 E4 */
+    220.00f, 261.63f, 349.23f, 261.63f,  /* F:  A3 C4 F4 C4 */
+    196.00f, 261.63f, 329.63f, 261.63f,  /* C:  G3 C4 E4 C4 */
+    246.94f, 293.66f, 392.00f, 293.66f   /* G:  B3 D4 G4 D4 */
+};
+static const float g_menu_bass[] = {
+    110.00f, 0.0f, 110.00f, 0.0f,  /* A2 */
+     87.31f, 0.0f,  87.31f, 0.0f,  /* F2 */
+    130.81f, 0.0f, 130.81f, 0.0f,  /* C3 */
+     98.00f, 0.0f,  98.00f, 0.0f   /* G2 */
+};
+#define MENU_LEN ((int)(sizeof(g_menu_melody) / sizeof(g_menu_melody[0])))
+
+/* 遊戲中 BGM：和弦進行 C-G-Am-F / I-V-vi-IV，
+   節奏較慢、音量較輕，不擾亂玩家 */
+static const float g_game_melody[] = {
+    261.63f, 329.63f, 392.00f, 329.63f,  /* C:  C4 E4 G4 E4 */
+    246.94f, 293.66f, 392.00f, 293.66f,  /* G:  B3 D4 G4 D4 */
+    220.00f, 261.63f, 329.63f, 261.63f,  /* Am: A3 C4 E4 C4 */
+    174.61f, 220.00f, 261.63f, 220.00f   /* F:  F3 A3 C4 A3 */
+};
+static const float g_game_bass[] = {
+    130.81f, 0.0f, 0.0f, 0.0f,  /* C3：每個和弦只響一次長音，不搶戲 */
+     98.00f, 0.0f, 0.0f, 0.0f,  /* G2 */
+    110.00f, 0.0f, 0.0f, 0.0f,  /* A2 */
+     87.31f, 0.0f, 0.0f, 0.0f   /* F2 */
+};
+#define GAME_LEN ((int)(sizeof(g_game_melody) / sizeof(g_game_melody[0])))
 
 /* BGM 狀態 */
 static int     g_bgm_on = 0;
 static Uint32  g_bgm_sample_pos = 0;
 
-/* 簡易 BGM 音符循環（0 代表靜音） */
-static const float g_bgm_notes[] = {
-    262.0f, 294.0f, 330.0f, 349.0f,
-    392.0f, 349.0f, 330.0f, 294.0f
-};
-#define BGM_NOTE_COUNT ((int)(sizeof(g_bgm_notes) / sizeof(g_bgm_notes[0])))
+/* 目前播放中的旋律/低音表與長度（由 audio_set_bgm_style 切換） */
+static const float *g_bgm_melody = g_menu_melody;
+static const float *g_bgm_bass   = g_menu_bass;
+static int          g_bgm_len    = MENU_LEN;
+
+/* BGM 風格參數：選單較快較明亮；遊戲中較慢較輕柔 */
+static int     g_bgm_style     = BGM_STYLE_MENU;
+static Uint32  g_bgm_step_len  = AUDIO_RATE / 3; /* 每個音符的取樣數 */
+static float   g_melody_gain   = 0.10f;          /* 旋律音量 */
+static float   g_bass_gain     = 0.09f;          /* 低音音量 */
+
+static float audio_noise(void)
+{
+    g_noise_state = g_noise_state * 1664525u + 1013904223u;
+    return (float)((int)(g_noise_state >> 16) - 32768) / 32768.0f;
+}
 
 /* =========================
  * 除錯記錄（寫到 build\input.log）
@@ -120,70 +165,99 @@ void dbg_log(const char *fmt, ...)
 
 static void audio_callback(void *userdata, Uint8 *stream, int len)
 {
-    Sint16 *out = (Sint16 *)stream;
-    (void)userdata;
-    int frames = len / (2 * g_audio_channels);  /* 每個 frame 有 channels 個 16-bit 取樣 */
-    int i, c;
+    float *out = (float *)stream;
+    const int samples = len / 4;   /* AUDIO_F32SYS：每個取樣 4 bytes */
+    int i;
 
-    for (i = 0; i < frames; i++) {
+    (void)userdata;
+
+    for (i = 0; i < samples; i++) {
         float value = 0.0f;
 
-        /* 通道 1：一次性音效（射擊/一般爆炸） */
-        if (g_tone_samples_left > 0 && g_tone_gain > 0.0f) {
-            g_phase += g_tone_freq / (float)AUDIO_RATE;
+        if (g_sfx_left > 0 && g_sfx_gain > 0.0f) {
+            float progress = 1.0f - (float)g_sfx_left / (float)g_sfx_total;
+            float envelope = 1.0f - progress; /* 線性衰減包絡 */
+            float freq = g_sfx_freq;
+
+            if (envelope < 0.0f) {
+                envelope = 0.0f;
+            }
+
+            if (g_sfx_kind == SFX_SHOOT) {
+                /* 頻率由高掃到低，做出「 pew 」激光感 */
+                float t = 1.0f - progress;          /* 1 → 0 */
+                freq = 200.0f + 800.0f * t * t;     /* 1000 → 200 Hz */
+            } else if (g_sfx_kind == SFX_BOOM) {
+                /* Boss 爆炸：低頻「轟」聲 200Hz 掃描到 45Hz（墜落感）
+                   疊加雜訊碎裂聲（爆炸碎片的「劈啪」聲） */
+                freq = 200.0f - 155.0f * progress;
+                value = audio_noise() * 0.6f;
+            } else if (g_sfx_kind == SFX_POWERUP) {
+                /* 道具：上升 chirp（600 → 1500 Hz），正弦波較圓潤 */
+                freq = 600.0f + 900.0f * progress;
+            } else if (g_sfx_kind == SFX_STAGE_CLEAR) {
+                /* 關卡通過：上升琶音 fanfare C5-E5-G5-C6，每音 0.15 秒 */
+                static const float notes[4] = { 523.25f, 659.25f, 783.99f, 1046.50f };
+                int note = (int)(progress * 4.0f);
+                if (note > 3) {
+                    note = 3;
+                }
+                freq = notes[note];
+            } else if (g_sfx_kind == SFX_DEATH) {
+                /* 玩家死亡：方波 500→60Hz 下滑 + 雜訊（墜毀感） */
+                freq = 500.0f - 440.0f * progress;
+                value = audio_noise() * 0.5f;
+            } else {
+                /* 一般爆炸：頻率略微下滑 + 雜訊 */
+                freq = 180.0f - 120.0f * progress;
+                value = audio_noise() * 0.7f;
+            }
+
+            g_phase += freq / (float)AUDIO_RATE;
             if (g_phase >= 1.0f) {
                 g_phase -= 1.0f;
             }
-            value = (g_phase < 0.5f) ? g_tone_gain : -g_tone_gain;
-            g_tone_samples_left--;
-        }
 
-        /* 通道 2：Boss 爆炸「轟」聲——頻率由高掃到低（如 200Hz→45Hz），
-           隨時間衰減做出「爆炸回落」感。掃描比固定低頻明顯得多，
-           筆電/喇叭也聽得到 */
-        if (g_tone2_samples_left > 0 && g_tone2_gain > 0.0f) {
-            float decay = (float)g_tone2_samples_left / (float)g_tone2_total;
-            float g2 = g_tone2_gain * decay;
-            float prog = 1.0f - decay;   /* 0 → 1 */
-            float freq = g_tone2_freq
-                       + (g_tone2_freq_end - g_tone2_freq) * prog;
-            g_tone2_phase += freq / (float)AUDIO_RATE;
-            if (g_tone2_phase >= 1.0f) {
-                g_tone2_phase -= 1.0f;
+            if (g_sfx_kind == SFX_POWERUP || g_sfx_kind == SFX_STAGE_CLEAR) {
+                value = sinf(6.2831853f * g_phase) * 0.9f;
+            } else if (g_sfx_kind == SFX_EXPLOSION || g_sfx_kind == SFX_BOOM) {
+                float tone = (g_phase < 0.5f) ? 1.0f : -1.0f;
+                value = (value + tone * 0.45f) * 0.5f;
+            } else if (g_sfx_kind == SFX_DEATH) {
+                /* 方波主音 + 雜訊底層，做出「墜毀」的粗糙感 */
+                float tone = (g_phase < 0.5f) ? 1.0f : -1.0f;
+                value = (value + tone * 0.55f) * 0.5f;
+            } else {
+                value = (g_phase < 0.5f) ? 1.0f : -1.0f;
             }
-            value += (g_tone2_phase < 0.5f) ? g2 : -g2;
-            g_tone2_samples_left--;
-        }
 
-        /* 通道 3：雜訊碎裂聲（白雜訊、平方衰減）——爆炸的「劈啪」碎片感 */
-        if (g_noise_samples_left > 0) {
-            float decay = (float)g_noise_samples_left / (float)g_noise_total;
-            g_noise_seed = g_noise_seed * 1103515245u + 12345u;
-            float n = (float)((g_noise_seed >> 16) & 0x7FFFu) / 16384.0f
-                    - 1.0f;   /* -1.0 ~ 1.0 */
-            value += n * 0.50f * decay * decay;
-            g_noise_samples_left--;
-        }
+            value *= g_sfx_gain * envelope;
+            g_sfx_left--;
+        } else if (g_bgm_on) {
+            int step = (int)((g_bgm_sample_pos / g_bgm_step_len) % g_bgm_len);
+            float mfreq = g_bgm_melody[step];
+            float bfreq = g_bgm_bass[step];
+            float mval = 0.0f, bval = 0.0f;
 
-        /* BGM：僅當三個音效通道都靜默時播放 */
-        if (g_tone_samples_left == 0 && g_tone2_samples_left == 0
-            && g_noise_samples_left == 0 && g_bgm_on) {
-            int note_idx = (int)((g_bgm_sample_pos / (AUDIO_RATE / 4)) % BGM_NOTE_COUNT);
-            float freq = g_bgm_notes[note_idx];
-            if (freq > 0.0f) {
-                g_phase += freq / (float)AUDIO_RATE;
+            if (mfreq > 0.0f) {
+                g_phase += mfreq / (float)AUDIO_RATE;
                 if (g_phase >= 1.0f) {
                     g_phase -= 1.0f;
                 }
-                value = (g_phase < 0.5f) ? 0.12f : -0.12f;
+                mval = g_melody_gain * sinf(6.2831853f * g_phase);
             }
+            if (bfreq > 0.0f) {
+                g_phase_bass += bfreq / (float)AUDIO_RATE;
+                if (g_phase_bass >= 1.0f) {
+                    g_phase_bass -= 1.0f;
+                }
+                bval = g_bass_gain * sinf(6.2831853f * g_phase_bass);
+            }
+            value = mval + bval;
             g_bgm_sample_pos++;
         }
 
-        /* 將產生的值寫入所有聲道（mono 或 stereo 都正確） */
-        for (c = 0; c < g_audio_channels; c++) {
-            out[i * g_audio_channels + c] = (Sint16)(value * 32767.0f);
-        }
+        out[i] = value;
     }
 }
 
@@ -193,7 +267,7 @@ bool audio_init(void)
 
     SDL_zero(want);
     want.freq     = AUDIO_RATE;
-    want.format   = AUDIO_S16SYS;
+    want.format   = AUDIO_F32SYS;   /* 32-bit float：與 WASAPI 原生格式相符 */
     want.channels = 1;
     want.samples  = AUDIO_SAMPLES;
     want.callback = audio_callback;
@@ -201,12 +275,12 @@ bool audio_init(void)
     if (SDL_OpenAudio(&want, &have) < 0) {
         /* 無音效裝置：遊戲仍可執行（無聲） */
         g_audio_ready = 0;
+        fprintf(stderr, "SDL_OpenAudio failed: %s (game runs muted)\n", SDL_GetError());
         dbg_log("audio_init: SDL_OpenAudio FAILED (%s)\n", SDL_GetError());
         return false;
     }
 
     g_audio_ready = 1;
-    g_audio_channels = have.channels;
     SDL_PauseAudio(0);
     dbg_log("audio_init: OK freq=%d format=0x%04x channels=%d samples=%d\n",
             have.freq, have.format, have.channels, have.samples);
@@ -221,65 +295,100 @@ void audio_cleanup(void)
     }
 }
 
+/* 內部共用：觸發一次性音效 */
+static void audio_play(SfxKind kind, float freq, float gain, float seconds)
+{
+    if (!g_audio_ready) {
+        return;
+    }
+
+    SDL_LockAudio();
+    g_sfx_kind = kind;
+    g_sfx_freq = freq;
+    g_sfx_gain = gain;
+    g_sfx_total = (Uint32)(AUDIO_RATE * seconds);
+    if (g_sfx_total < 1) {
+        g_sfx_total = 1;
+    }
+    g_sfx_left = g_sfx_total;
+    g_phase = 0.0f;
+    SDL_UnlockAudio();
+}
+
 void audio_play_shoot(void)
 {
-    if (!g_audio_ready) return;
-    g_tone_freq = 880.0f;
-    g_tone_gain = 0.25f;
-    g_tone_samples_left = (Uint32)(AUDIO_RATE * 0.05); /* 50ms */
+    audio_play(SFX_SHOOT, 800.0f, 0.08f, 0.10f);
 }
 
 void audio_play_explosion(void)
 {
-    if (!g_audio_ready) return;
-    g_tone_freq = 120.0f;
-    g_tone_gain = 0.35f;
-    g_tone_samples_left = (Uint32)(AUDIO_RATE * 0.15); /* 150ms */
+    audio_play(SFX_EXPLOSION, 180.0f, 0.40f, 0.35f);
 }
 
 void audio_play_boss_explosion(void)
 {
-    if (!g_audio_ready) {
-        dbg_log("boss_explosion: NOT played (audio not ready)\n");
-        return;
-    }
-    dbg_log("boss_explosion: playing 3-layer sound\n");
-    /* 通道 1：中頻「劈」聲（短促開場，先聲奪人） */
-    g_tone_freq = 320.0f;
-    g_tone_gain = 0.35f;
-    g_tone_samples_left = (Uint32)(AUDIO_RATE * 0.10); /* 100ms */
-
-    /* 通道 2：低頻「轟」聲——200Hz 掃描到 45Hz（1 秒、漸弱），
-       頻率掃描讓爆炸有「墜落」的重量感，而且比固定 50Hz 明顯得多 */
-    g_tone2_freq = 200.0f;
-    g_tone2_freq_end = 45.0f;
-    g_tone2_gain = 0.60f;
-    g_tone2_total = (Uint32)(AUDIO_RATE * 1.00);      /* 1000ms */
-    g_tone2_samples_left = g_tone2_total;
-
-    /* 通道 3：雜訊碎裂聲（350ms、平方衰減）——爆炸碎片的「劈啪」聲 */
-    g_noise_total = (Uint32)(AUDIO_RATE * 0.35);
-    g_noise_samples_left = g_noise_total;
+    /* 低頻轟鳴 200→45Hz 掃描 + 雜訊碎片，0.8 秒、音量 0.55 */
+    audio_play(SFX_BOOM, 200.0f, 0.55f, 0.80f);
 }
 
 void audio_play_powerup(void)
 {
-    if (!g_audio_ready) return;
-    g_tone_freq = 1200.0f;
-    g_tone_gain = 0.20f;
-    g_tone_samples_left = (Uint32)(AUDIO_RATE * 0.10); /* 100ms */
+    /* 上升 chirp 600→1500Hz，0.12 秒 */
+    audio_play(SFX_POWERUP, 600.0f, 0.20f, 0.12f);
+}
+
+void audio_play_stage_clear(void)
+{
+    /* 上升琶音 fanfare C5-E5-G5-C6，0.6 秒、音量 0.22 */
+    audio_play(SFX_STAGE_CLEAR, 523.25f, 0.22f, 0.60f);
+}
+
+void audio_play_death(void)
+{
+    /* 方波下滑 500→60Hz + 雜訊，1.2 秒、音量 0.35 */
+    audio_play(SFX_DEATH, 500.0f, 0.35f, 1.20f);
 }
 
 void audio_play_bgm(void)
 {
     if (!g_audio_ready) return;
+    SDL_LockAudio();
     g_bgm_on = 1;
     g_bgm_sample_pos = 0;
+    g_phase_bass = 0.0f;
+    SDL_UnlockAudio();
 }
 
 void audio_stop_bgm(void)
 {
+    SDL_LockAudio();
     g_bgm_on = 0;
+    SDL_UnlockAudio();
+}
+
+/* 切換 BGM 風格：
+ * BGM_STYLE_MENU：選單——較快、較明亮（Am-F-C-G）
+ * BGM_STYLE_GAME：遊戲中——較慢、較輕柔（C-G-Am-F） */
+void audio_set_bgm_style(int style)
+{
+    SDL_LockAudio();
+    g_bgm_style = style;
+    if (style == BGM_STYLE_GAME) {
+        g_bgm_melody   = g_game_melody;
+        g_bgm_bass     = g_game_bass;
+        g_bgm_len      = GAME_LEN;
+        g_bgm_step_len = (AUDIO_RATE * 2) / 5; /* 每步 0.4 秒，較慢 */
+        g_melody_gain  = 0.05f;                /* 較輕，不擾亂玩家 */
+        g_bass_gain    = 0.04f;
+    } else {
+        g_bgm_melody   = g_menu_melody;
+        g_bgm_bass     = g_menu_bass;
+        g_bgm_len      = MENU_LEN;
+        g_bgm_step_len = AUDIO_RATE / 3;       /* 每步 0.3 秒 */
+        g_melody_gain  = 0.10f;
+        g_bass_gain    = 0.09f;
+    }
+    SDL_UnlockAudio();
 }
 
 /* =========================
@@ -1434,7 +1543,7 @@ void render_menu(const Game *game)
 
     for (i = 0; i < BOSS_MODE_COUNT; i++) {
         int card_y = 240 + i * 62;
-        bool selected = (game->boss_mode == i);
+        bool selected = (game->boss_mode == (BossMode)i);
         SDL_Rect card = { 50, card_y, 380, 54 };
 
         /* 卡片底色與邊框 */

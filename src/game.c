@@ -19,6 +19,10 @@ bool game_init(Game *game)
     game_reset(game);
     game->state = GAME_STATE_MENU;
     game->running = true;
+
+    /* 主選單 BGM（Am-F-C-G，較快較明亮） */
+    audio_set_bgm_style(BGM_STYLE_MENU);
+    audio_play_bgm();
     return true;
 }
 
@@ -64,6 +68,11 @@ void game_update(Game *game)
     if (game->state == GAME_STATE_STAGE_CLEAR) {
         explosions_update(game);
         game->stage_clear_timer--;
+        /* 倒數到 120（擊殺後約 1 秒）：Boss 爆炸音效已播完，
+           此時播放過關 fanfare 才不會被爆炸聲蓋掉 */
+        if (game->stage_clear_timer == 120) {
+            audio_play_stage_clear();
+        }
         if (game->stage_clear_timer <= 0) {
             stage_next(game);
         }
@@ -73,6 +82,13 @@ void game_update(Game *game)
     /* 破關畫面：讓最後一個 Boss 的爆炸動畫播完 */
     if (game->state == GAME_STATE_VICTORY) {
         explosions_update(game);
+        /* 倒數結束（約 1 秒後）播放破關 fanfare */
+        if (game->victory_sfx_timer > 0) {
+            game->victory_sfx_timer--;
+            if (game->victory_sfx_timer == 0) {
+                audio_play_stage_clear();
+            }
+        }
         return;
     }
 
@@ -82,6 +98,8 @@ void game_update(Game *game)
             game->game_over_timer--;
         } else {
             game->state = GAME_STATE_MENU;
+            audio_set_bgm_style(BGM_STYLE_MENU);
+            audio_play_bgm();
         }
         return;
     }
