@@ -243,11 +243,12 @@ void lasers_update(Game *game)
 
         l->timer--;
 
+        /* 跟隨 Boss：警告與發射階段都跟著動（機翼雷射用） */
+        if (l->follow_boss && game->boss.active) {
+            l->x = game->boss.rect.x + game->boss.rect.w / 2.0f + l->follow_off;
+        }
+
         if (l->state == 0) {
-            /* 警告階段：機翼雷射跟隨 Boss 移動 */
-            if (l->follow_boss && game->boss.active) {
-                l->x = game->boss.rect.x + game->boss.rect.w / 2.0f + l->follow_off;
-            }
             if (l->timer <= 0) {
                 /* 進入發射階段 */
                 l->state = 1;
