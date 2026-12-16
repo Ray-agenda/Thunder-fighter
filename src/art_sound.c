@@ -58,6 +58,8 @@ static SDL_Texture *g_tex_explosion       = NULL;
 static SDL_Texture *g_tex_boss[TOTAL_STAGES] = { NULL };  /* 5 關 Boss 圖 */
 static SDL_Texture *g_bg_tex = NULL;  /* 背景圖（載入失敗時保持 NULL，改用純色） */
 static SDL_Texture *g_bg_god_tex = NULL;  /* 神怒模式專用背景「機械要塞決戰」（載入失敗時退回一般背景） */
+static SDL_Texture *g_bg_fire_tex = NULL; /* ENRAGED 模式專用背景「熔岩烈焰」（載入失敗時退回一般背景） */
+static SDL_Texture *g_bg_ice_tex = NULL;  /* ANGRY 模式專用背景「冰霜星環」（載入失敗時退回一般背景） */
 
 #define EXPLOSION_FRAME_W 64   /* 爆炸圖條：9 格、每格 64x64 */
 
@@ -526,6 +528,9 @@ bool assets_init(void)
         g_bg_tex = load_asset_tex("assets/bg.png");
         /* 神怒模式背景（載入失敗時 g_bg_god_tex 為 NULL，神怒模式退回一般背景） */
         g_bg_god_tex = load_asset_tex("assets/bg_god.png");
+        /* ENRAGED/ANGRY 模式背景（載入失敗時退回一般背景） */
+        g_bg_fire_tex = load_asset_tex("assets/bg_fire.png");
+        g_bg_ice_tex = load_asset_tex("assets/bg_ice.png");
     }
 
     if (TTF_Init() == 0) {
@@ -559,6 +564,8 @@ void assets_cleanup(void)
     }
     if (g_bg_tex) { SDL_DestroyTexture(g_bg_tex); g_bg_tex = NULL; }
     if (g_bg_god_tex) { SDL_DestroyTexture(g_bg_god_tex); g_bg_god_tex = NULL; }
+    if (g_bg_fire_tex) { SDL_DestroyTexture(g_bg_fire_tex); g_bg_fire_tex = NULL; }
+    if (g_bg_ice_tex) { SDL_DestroyTexture(g_bg_ice_tex); g_bg_ice_tex = NULL; }
 
     /* 文字快取 */
     {
@@ -830,6 +837,20 @@ void render_clear(int stage, BossMode mode)
     if (mode == BOSS_MODE_GOD_ANGER && g_bg_god_tex) {
         SDL_RenderClear(g_renderer);
         SDL_RenderCopy(g_renderer, g_bg_god_tex, NULL, NULL);
+        return;
+    }
+
+    /* ENRAGED 模式：繪製「熔岩烈焰」背景圖（載入失敗時退回一般背景/純色） */
+    if (mode == BOSS_MODE_ENRAGED && g_bg_fire_tex) {
+        SDL_RenderClear(g_renderer);
+        SDL_RenderCopy(g_renderer, g_bg_fire_tex, NULL, NULL);
+        return;
+    }
+
+    /* ANGRY 模式：繪製「冰霜星環」背景圖（載入失敗時退回一般背景/純色） */
+    if (mode == BOSS_MODE_ANGRY && g_bg_ice_tex) {
+        SDL_RenderClear(g_renderer);
+        SDL_RenderCopy(g_renderer, g_bg_ice_tex, NULL, NULL);
         return;
     }
 
