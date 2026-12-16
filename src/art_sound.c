@@ -1530,10 +1530,16 @@ void render_menu(const Game *game)
     /* 用時間當動畫時鐘：選單狀態 frame_count 不會累加，SDL_GetTicks 任何狀態都前進 */
     unsigned int f = (unsigned int)(SDL_GetTicks() / 16);
 
-    /* ===== 1. 背景：神怒模式用「機械要塞決戰」圖，否則深空漸層 ===== */
+    /* ===== 1. 背景：各模式專用背景圖（神怒/烈焰/冰霜），否則深空漸層 ===== */
     if (game->boss_mode == BOSS_MODE_GOD_ANGER && g_bg_god_tex) {
         SDL_RenderClear(g_renderer);
         SDL_RenderCopy(g_renderer, g_bg_god_tex, NULL, NULL);
+    } else if (game->boss_mode == BOSS_MODE_ENRAGED && g_bg_fire_tex) {
+        SDL_RenderClear(g_renderer);
+        SDL_RenderCopy(g_renderer, g_bg_fire_tex, NULL, NULL);
+    } else if (game->boss_mode == BOSS_MODE_ANGRY && g_bg_ice_tex) {
+        SDL_RenderClear(g_renderer);
+        SDL_RenderCopy(g_renderer, g_bg_ice_tex, NULL, NULL);
     } else {
         for (y = 0; y < SCREEN_HEIGHT; y += 8) {
             float t = (float)y / (float)SCREEN_HEIGHT;
