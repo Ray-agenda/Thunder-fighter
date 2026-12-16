@@ -187,7 +187,7 @@ void game_render(const Game *game)
         }
     }
 
-    render_clear(game->stage);
+    render_clear(game->stage, game->boss_mode);
 
     /* 星空背景（所有狀態都畫） */
     render_starfield(game->stars, MAX_STARS);

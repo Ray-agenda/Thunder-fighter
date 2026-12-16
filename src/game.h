@@ -342,7 +342,7 @@ void highscore_save(int score);
 bool assets_init(void);
 void assets_cleanup(void);
 
-void render_clear(int stage);
+void render_clear(int stage, BossMode mode);
 void render_present(void);
 bool render_shake_begin(void);
 void render_shake_end(int dx, int dy);

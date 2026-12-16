@@ -56,6 +56,8 @@ static SDL_Texture *g_tex_enemy_fast      = NULL;
 static SDL_Texture *g_tex_enemy_tank      = NULL;
 static SDL_Texture *g_tex_explosion       = NULL;
 static SDL_Texture *g_tex_boss[TOTAL_STAGES] = { NULL };  /* 5 關 Boss 圖 */
+static SDL_Texture *g_bg_tex = NULL;  /* 背景圖（載入失敗時保持 NULL，改用純色） */
+static SDL_Texture *g_bg_god_tex = NULL;  /* 神怒模式專用背景「機械要塞決戰」（載入失敗時退回一般背景） */
 
 #define EXPLOSION_FRAME_W 64   /* 爆炸圖條：9 格、每格 64x64 */
 
@@ -395,17 +397,17 @@ void audio_set_bgm_style(int style)
  * 影片/資源
  * ========================= */
 
-/* 載入 sprite：先試 assets/...，再試 ../assets/...
- * （exe 在 build\ 執行時，../assets 才找得到） */
-static SDL_Texture *load_sprite(const char *name)
+/* 載入資源紋理：先試相對路徑 relpath，再試 ../relpath，
+ * 最後試 exe 所在資料夾（無論從哪裡啟動都找得到）。 */
+static SDL_Texture *load_asset_tex(const char *relpath)
 {
     SDL_Texture *tex;
-    char path[256];
+    char path[512];
 
-    SDL_snprintf(path, sizeof(path), "assets/sprites/%s", name);
+    SDL_snprintf(path, sizeof(path), "%s", relpath);
     tex = IMG_LoadTexture(g_renderer, path);
     if (!tex) {
-        SDL_snprintf(path, sizeof(path), "../assets/sprites/%s", name);
+        SDL_snprintf(path, sizeof(path), "../%s", relpath);
         tex = IMG_LoadTexture(g_renderer, path);
     }
 #ifdef _WIN32
@@ -421,8 +423,7 @@ static SDL_Texture *load_sprite(const char *name)
                 char utf8[MAX_PATH * 4];
                 if (WideCharToMultiByte(CP_UTF8, 0, wexe, -1,
                                         utf8, sizeof(utf8), NULL, NULL) > 0) {
-                    SDL_snprintf(path, sizeof(path),
-                                 "%s/assets/sprites/%s", utf8, name);
+                    SDL_snprintf(path, sizeof(path), "%s/%s", utf8, relpath);
                     tex = IMG_LoadTexture(g_renderer, path);
                 }
             }
@@ -431,9 +432,17 @@ static SDL_Texture *load_sprite(const char *name)
 #endif
     if (!tex) {
         fprintf(stderr, "IMG_LoadTexture failed for %s: %s\n",
-                name, IMG_GetError());
+                relpath, IMG_GetError());
     }
     return tex;
+}
+
+/* 載入 sprite（assets/sprites/ 下的 PNG） */
+static SDL_Texture *load_sprite(const char *name)
+{
+    char relpath[288];
+    SDL_snprintf(relpath, sizeof(relpath), "assets/sprites/%s", name);
+    return load_asset_tex(relpath);
 }
 
 bool assets_init(void)
@@ -513,6 +522,10 @@ bool assets_init(void)
                 g_tex_boss[i] = load_sprite(name);
             }
         }
+        /* 背景圖（載入失敗時 g_bg_tex 為 NULL，render_clear 會退回純色） */
+        g_bg_tex = load_asset_tex("assets/bg.png");
+        /* 神怒模式背景（載入失敗時 g_bg_god_tex 為 NULL，神怒模式退回一般背景） */
+        g_bg_god_tex = load_asset_tex("assets/bg_god.png");
     }
 
     if (TTF_Init() == 0) {
@@ -544,6 +557,8 @@ void assets_cleanup(void)
             if (g_tex_boss[i]) { SDL_DestroyTexture(g_tex_boss[i]); g_tex_boss[i] = NULL; }
         }
     }
+    if (g_bg_tex) { SDL_DestroyTexture(g_bg_tex); g_bg_tex = NULL; }
+    if (g_bg_god_tex) { SDL_DestroyTexture(g_bg_god_tex); g_bg_god_tex = NULL; }
 
     /* 文字快取 */
     {
@@ -809,9 +824,23 @@ static void draw_text(const char *text, int x, int y, int size,
  * 渲染
  * ========================= */
 
-void render_clear(int stage)
+void render_clear(int stage, BossMode mode)
 {
-    /* 每關不同色調（皆為暗色，確保sprite和星空清楚可見） */
+    /* 神怒模式：繪製「機械要塞決戰」背景圖（載入失敗時退回一般背景/純色） */
+    if (mode == BOSS_MODE_GOD_ANGER && g_bg_god_tex) {
+        SDL_RenderClear(g_renderer);
+        SDL_RenderCopy(g_renderer, g_bg_god_tex, NULL, NULL);
+        return;
+    }
+
+    /* 有背景圖：直接繪製全螢幕背景圖 */
+    if (g_bg_tex) {
+        SDL_RenderClear(g_renderer);
+        SDL_RenderCopy(g_renderer, g_bg_tex, NULL, NULL);
+        return;
+    }
+
+    /* 無背景圖：每關不同純色調（皆為暗色，確保sprite和星空清楚可見） */
     Uint8 r = 10, g = 10, b = 30;
     switch (stage) {
         case 1:  r = 12; g = 26; b = 66; break;  /* 第 1 關：藍天 */
@@ -1480,30 +1509,35 @@ void render_menu(const Game *game)
     /* 用時間當動畫時鐘：選單狀態 frame_count 不會累加，SDL_GetTicks 任何狀態都前進 */
     unsigned int f = (unsigned int)(SDL_GetTicks() / 16);
 
-    /* ===== 1. 深空漸層背景（上深藍 → 下近黑） ===== */
-    for (y = 0; y < SCREEN_HEIGHT; y += 8) {
-        float t = (float)y / (float)SCREEN_HEIGHT;
-        SDL_Rect band = { 0, y, SCREEN_WIDTH, 8 };
-        SDL_SetRenderDrawColor(g_renderer,
-            (Uint8)(12 - 10 * t),
-            (Uint8)(16 - 14 * t),
-            (Uint8)(48 - 40 * t), 255);
-        SDL_RenderFillRect(g_renderer, &band);
-    }
+    /* ===== 1. 背景：神怒模式用「機械要塞決戰」圖，否則深空漸層 ===== */
+    if (game->boss_mode == BOSS_MODE_GOD_ANGER && g_bg_god_tex) {
+        SDL_RenderClear(g_renderer);
+        SDL_RenderCopy(g_renderer, g_bg_god_tex, NULL, NULL);
+    } else {
+        for (y = 0; y < SCREEN_HEIGHT; y += 8) {
+            float t = (float)y / (float)SCREEN_HEIGHT;
+            SDL_Rect band = { 0, y, SCREEN_WIDTH, 8 };
+            SDL_SetRenderDrawColor(g_renderer,
+                (Uint8)(12 - 10 * t),
+                (Uint8)(16 - 14 * t),
+                (Uint8)(48 - 40 * t), 255);
+            SDL_RenderFillRect(g_renderer, &band);
+        }
 
-    /* ===== 2. 三層滾動星空（遠/中/近不同速度與亮度，營造飛行感） ===== */
-    for (i = 0; i < 96; i++) {
-        int layer = i % 3;                 /* 0=遠 1=中 2=近 */
-        int speed = 1 + layer;             /* 遠星慢、近星快 */
-        int size  = 1 + layer;
-        int sx = (i * 97 + layer * 31) % SCREEN_WIDTH;
-        int sy = ((i * 57 + layer * 13) + (int)f * speed) % SCREEN_HEIGHT;
-        int bright = 80 + layer * 55 + (int)((i * 13 + f / 9) % 40);  /* 閃爍 */
-        SDL_Rect star = { sx, sy, size, size };
-        SDL_SetRenderDrawColor(g_renderer,
-            (Uint8)bright, (Uint8)bright,
-            (Uint8)(bright + 25 > 255 ? 255 : bright + 25), 255);
-        SDL_RenderFillRect(g_renderer, &star);
+        /* ===== 2. 三層滾動星空（遠/中/近不同速度與亮度，營造飛行感） ===== */
+        for (i = 0; i < 96; i++) {
+            int layer = i % 3;                 /* 0=遠 1=中 2=近 */
+            int speed = 1 + layer;             /* 遠星慢、近星快 */
+            int size  = 1 + layer;
+            int sx = (i * 97 + layer * 31) % SCREEN_WIDTH;
+            int sy = ((i * 57 + layer * 13) + (int)f * speed) % SCREEN_HEIGHT;
+            int bright = 80 + layer * 55 + (int)((i * 13 + f / 9) % 40);  /* 閃爍 */
+            SDL_Rect star = { sx, sy, size, size };
+            SDL_SetRenderDrawColor(g_renderer,
+                (Uint8)bright, (Uint8)bright,
+                (Uint8)(bright + 25 > 255 ? 255 : bright + 25), 255);
+            SDL_RenderFillRect(g_renderer, &star);
+        }
     }
 
     /* ===== 3. 兩架敵機在背景緩慢下墜（戰爭氛圍） ===== */
